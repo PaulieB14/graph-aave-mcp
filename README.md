@@ -11,12 +11,13 @@
   <img width="380" height="200" src="https://glama.ai/mcp/servers/@PaulieB14/graph-aave-mcp/badge" />
 </a>
 
-**MCP server for [AAVE](https://aave.com/) V2, V3, and V4 — 64 tools across 18 Graph subgraphs + the Aave V4 API + V4 Omnigraph (for data the REST API doesn't expose).**
+**MCP server for [AAVE](https://aave.com/) V2, V3, and V4 — 66 tools across 18 Graph subgraphs + the Aave V4 API + V4 Omnigraph (for data the REST API doesn't expose).**
 
 Covers lending markets, user positions, health factors, **cross-chain liquidation risk monitoring**, liquidations, flash loans, governance, V4 hubs/spokes, exchange rates, swap quotes, loan swaps, Base equity gap shock, rewards, and protocol history.
 
 ## What's new
 
+- `where_is_cheaper` compares an Aave V3 Ethereum position with Spark, Compound v3, Morpho, Fluid, Liquity V2, Maker, Sky, and Aave V4, and only recommends a move the destination can actually hold
 - `compare_aave_rates` reads live borrow and supply APYs from the public Aave V3 API across every mainnet market (Core, Lido, EtherFi, Horizon, Base, and the rest)
 - `get_v3_position_risk` rejects a malformed address before any RPC call, reports an empty wallet as no open position, and drops supply-cap noise on dust, frozen reserves, and broken caps
 - `get_v3_position_risk` prices a V3 position from AaveOracle (Pool, PoolDataProvider, Oracle) so a stale subgraph price cannot inflate the health factor
@@ -220,6 +221,50 @@ A malformed address returns an invalid-address error and does not claim that RPC
 
 ---
 
+## Where it's cheaper
+
+1 tool. Ethereum mainnet. Compares an Aave V3 position with the other lending protocols DeFi Saver users move between, and recommends a move only when the destination is actually usable.
+
+| Tool | Description |
+|------|-------------|
+| `where_is_cheaper` | Read a wallet's Aave V3 Ethereum Core position, or pass collateral and debt amounts. Compare borrow APY, collateral acceptance, max LTV, liquidation threshold, available liquidity, and the health factor the position would have. Default bar is 0.25 percentage points and a destination health factor of at least 1.2. |
+
+Pass `userAddress`, or `collateral` and `debt` (`{ symbol, amount, amountUsd? }`). `chain` accepts `base`, `arbitrum`, `optimism`, and `polygon` as extension points; those return a coverage gap and no rates.
+
+A suggestion looks like: "Compound v3 borrows USDC against WETH and cbBTC 1.14% cheaper than your Aave V3 Ethereum Core USDC borrow (3.32% vs 4.46%); est. savings $685/yr on $60,132 debt." Collateral yield is netted. If the cheaper borrow gives up more supply yield than it saves, `recommendMove` is false and the text says so. BOLD (Liquity V2) and DAI (Maker) are reported under `otherDebtAsset` and are not treated as a saving on a USDC borrow.
+
+`draft_defisaver_recipe` encodes an unsigned move for the user's own Safe or DSProxy. It uses `@defisaver/sdk` and checks every action id against [defisaver/defisaver-v3-contracts](https://github.com/defisaver/defisaver-v3-contracts) `addresses/mainnet.json` (commit `1cd803df4023a0e892fcf6aa6e5b72cdeea68a62`). The recipe is a Balancer flash loan, payback, full withdraw, supply or Fluid open, an Aave/Spark collateral switch, and a borrow sized to repay the flash loan. It does not simulate, sign, or submit.
+
+| Source | Destination | Encoded |
+|--------|-------------|---------|
+| Aave V3 Core, Lido, EtherFi, or Spark | Aave V3 Core, Lido, EtherFi, or Spark | Yes. Actions `AaveV3*` / `Spark*` payback, withdraw, supply, borrow, collateral switch |
+| Aave V3 or Spark | Compound v3 (USDC, WETH, USDT, wstETH debt) | Yes. `CompV3Supply`, `CompV3Borrow` |
+| Aave V3 or Spark | Morpho Blue, one collateral | Yes, when `morphoMarket` params are supplied. `MorphoBlueSupplyCollateral`, `MorphoBlueBorrow` |
+| Aave V3 or Spark | One Fluid Vault T1 | Yes, when `fluidVault` is supplied. `FluidVaultT1Open`. Native-ETH vaults are not encoded from WETH |
+| — | Liquity V2 | No. `LiquityV2Open` exists; debt is BOLD and the rate is user-set |
+| — | Maker | No. `McdSupply` / `McdGenerate` borrow DAI |
+| — | Sky | No. Staking actions only |
+| — | Aave V4 | No. The repo has delegate actions, not a simple supply/borrow move |
+
+### Data source for each protocol
+
+| Protocol | What is compared | Source | Gap |
+|----------|------------------|--------|-----|
+| Aave V3 | Position, Core rates, Lido / EtherFi / Horizon | Aave V3 Ethereum subgraph (`QmX2VfvEspbShTdcjefWeG3CKBVXKWm9naxH6TVhqPb9qY`) when `GRAPH_API_KEY` is set. Otherwise the public [Aave V3 API](https://api.v3.aave.com/graphql). Max LTV and liquidation threshold from each market's `AaveProtocolDataProvider`. | Other chains are not queried. |
+| Aave V4 | Ethereum spoke borrow and supply APY | [Aave V4 API](https://api.v4.aave.com/graphql) | The payload has no max LTV or liquidation threshold, so a V4 move is not recommended. |
+| Spark | SparkLend Ethereum borrow, collateral factors, liquidity | Spark `ProtocolDataProvider` `0xFc21d6d146E6086B8359705C8b28512a983db0cb` via Ethereum RPC | Subgraph `GbKdmBe4ycCYCQLQSjqGg6UHYoYfbyJyq5WrG35pv1si` was last published years ago and had no gateway queries in 30 days, so it is not used. |
+| Compound v3 | USDC, WETH, USDT, and wstETH Comet markets | Comet `getBorrowRate` / `getAssetInfo` via Ethereum RPC | Same for subgraph `AwoxEZbiWLvv6e3QdvdMZw4WDURdGbvPfHmZRc8Dpfz9`. Collateral supply caps are not compared. Collateral does not earn the base-asset supply rate. |
+| Morpho Blue | Listed markets for the position's collateral and debt | [Morpho GraphQL](https://api.morpho.org/graphql) | Not a Graph subgraph. The GraphQL API shuts down on 2027-01-31. One market is one collateral. |
+| Morpho vaults | Listed vault supply APY | Same Morpho API | Supply only. Not treated as a new home for collateral that is backing a borrow. |
+| Fluid | Single-collateral vaults and fToken supply | [Fluid API](https://api.fluid.instadapp.io) `v2/borrowing/1/vaults` and `v2/lending/1/tokens` | No lending subgraph was found. Two-token smart vaults are omitted. ETH is matched to WETH and the wrap is called out. |
+| Liquity V2 | Average interest on WETH, wstETH, and rETH branches | [Liquity stats](https://api.liquity.org/v2/ethereum.json) | No protocol borrow APY. Debt is BOLD. The stats payload has no minimum collateral ratio, so max LTV is not reported. |
+| Maker | Stability fee, debt ceiling, liquidation ratio for the major ilks | Maker `vat` `0x35D1b3F3D7966A1DFe207aa4514C12a259A0492B`, `jug` `0x19c0976f590D67707E62397C87829d896Dc0f1F1`, `spot` `0x65C79fcB50Ca1594B025960e539eD7A9a6D434A3` | Debt is DAI. The MakerDAO Ethereum subgraph had no recent gateway queries and is not used. |
+| Sky | Sky Savings Rate | `sUSDS` `0xa3931d71877C0E7a3148CB7Eb4463524FEc27fbD` `ssr()` | Supply-only for USDS. No borrow market in this read. |
+
+Missing fields stay missing. The tool does not invent a rate when a source is down or a parameter is absent.
+
+---
+
 ## V4 Tools (Aave API)
 
 16 tools powered by `api.v4.aave.com/graphql`. **No API key needed.** (`api.aave.com/graphql` is an alias for the same schema; override either with `AAVE_V4_API_URL`.)
@@ -395,7 +440,7 @@ chain". Every backend call now fails loudly instead.
 | `GRAPH_API_KEY` | all subgraph + Omnigraph tools | [Free key](https://thegraph.com/studio/apikeys/). V4 AaveKit tools work without it. |
 | `ETHEREUM_RPC_URL` (and `BASE_`, `ARBITRUM_`, `POLYGON_`, `OPTIMISM_`, `AVALANCHE_`) | live on-chain tools and `get_oracle_status` | Optional. When unset, several public RPCs are tried in order with backoff. A dedicated URL is still what you want in production. |
 | `AAVE_V4_API_URL` | V4 AaveKit tools | Defaults to `https://api.v4.aave.com/graphql`. |
-| `AAVE_V3_API_URL` | `compare_aave_rates` | Defaults to `https://api.v3.aave.com/graphql`. No key. |
+| `AAVE_V3_API_URL` | `compare_aave_rates`, `where_is_cheaper` | Defaults to `https://api.v3.aave.com/graphql`. No key. `where_is_cheaper` uses it when `GRAPH_API_KEY` is unset, and always for non-Core Ethereum markets. |
 | `AAVE_V4_ETHEREUM_SUBGRAPH_ID` | V4 Ethereum / Omnigraph tools | Defaults to subgraph `2Gu5HCAnWrNk2pXidscdhNEQhrwLgMKmssuCe9JhZhAe` (queried by subgraph ID, follows republishes). |
 | `AAVE_V4_OMNIGRAPH_DEPLOYMENT_ID` | V4 Ethereum / Omnigraph tools | Optional: pin a specific deployment (IPFS hash) instead of the subgraph ID. |
 | `AAVE_V4_BASE_SUBGRAPH_ID` | V4 subgraph tools (`network: base`) | Defaults to `9x1tg7KX3RXspnK7R1mahAZsM5gTmFhLrmJSbkoBsDdq`. |

@@ -47,6 +47,8 @@ import {
 } from "./viewContracts.js";
 import { getV3PositionRisk, positionRiskError, V3_MARKET_NAMES } from "./v3PositionRisk.js";
 import { compareAaveRates } from "./compareAaveRates.js";
+import { draftDefiSaverRecipe } from "./whereCheaper/dfsRecipe.js";
+import { WHERE_CHEAPER_CHAIN_NAMES, whereIsCheaper } from "./whereCheaper/index.js";
 import {
   noteFinding,
   listFindings,
@@ -3119,6 +3121,148 @@ server.registerTool("get_oracle_status", {
     return errorResult(error);
   }
 });
+
+server.registerTool(
+  "where_is_cheaper",
+  {
+    description:
+      "Cross-protocol borrow and supply comparison for an Aave position, in the style of a DeFi Saver 'where is it cheaper' check. " +
+      "Pass an Ethereum wallet (read from the Aave V3 subgraph when GRAPH_API_KEY is set, otherwise the public Aave V3 API) " +
+      "or pass collateral and debt symbols with amounts. " +
+      "Compares Aave V3 Ethereum markets (Core, Lido, EtherFi, Horizon), SparkLend, Compound v3, Morpho Blue, " +
+      "Fluid vaults, and reports Liquity V2, Maker vaults, Sky Savings Rate, and Aave V4 with explicit gaps. " +
+      "A suggestion is returned only when another protocol's borrow APY is at least minAprDeltaPct (default 0.25 percentage points) cheaper, " +
+      "the destination accepts the collateral, max LTV covers the debt, liquidity covers the size, and the health factor would be at least minHealthFactor (default 1.2). " +
+      "Different debt assets (BOLD, DAI) are listed separately and are not treated as a USDC saving. " +
+      "Missing rates stay missing. Ethereum mainnet only; other chain names return a coverage gap. " +
+      "This does not build, sign, or submit a transaction. A DeFi Saver recipe is not encoded.",
+    inputSchema: {
+      chain: z
+        .enum(WHERE_CHEAPER_CHAIN_NAMES)
+        .default("ethereum")
+        .describe("Network. Only ethereum is queried. base, arbitrum, optimism, and polygon return a coverage gap."),
+      userAddress: z
+        .string()
+        .optional()
+        .describe("Wallet with an Aave V3 Ethereum Core position (0x...). Omit when passing collateral and debt yourself."),
+      collateral: z
+        .array(z.object({
+          symbol: z.string().describe("Collateral symbol, e.g. WETH or cbBTC"),
+          amount: z.number().positive().describe("Amount in whole tokens"),
+          amountUsd: z.number().positive().optional().describe("USD value. Priced from the Aave oracle when omitted."),
+        }))
+        .optional()
+        .describe("Collateral legs, used only when userAddress is omitted."),
+      debt: z
+        .array(z.object({
+          symbol: z.string().describe("Debt symbol, e.g. USDC"),
+          amount: z.number().positive().describe("Amount in whole tokens"),
+          amountUsd: z.number().positive().optional().describe("USD value. Priced from the Aave oracle when omitted."),
+        }))
+        .optional()
+        .describe("Debt legs, used only when userAddress is omitted."),
+      minAprDeltaPct: z
+        .number()
+        .min(0)
+        .max(100)
+        .default(0.25)
+        .describe("Minimum borrow-APY gap, in percentage points, before a move is called cheaper. Default 0.25."),
+      minHealthFactor: z
+        .number()
+        .min(1)
+        .max(10)
+        .default(1.2)
+        .describe("Destination health factor below this is reported but not recommended. Default 1.2."),
+    },
+  },
+  async (args) => {
+    try {
+      return textResult(await whereIsCheaper(args));
+    } catch (error) {
+      return errorResult(error);
+    }
+  }
+);
+
+server.registerTool(
+  "draft_defisaver_recipe",
+  {
+    description:
+      "Draft an unsigned DeFi Saver recipe that moves an Ethereum Aave V3 or Spark position to Spark, Aave V3, Compound v3, Morpho Blue, or a Fluid Vault T1. " +
+      "Uses @defisaver/sdk and checks every action id against defisaver/defisaver-v3-contracts mainnet addresses (commit pinned in the server). " +
+      "The recipe is a Balancer flash loan, payback, withdraw, supply or open, collateral switch when the destination is Aave or Spark, and a borrow sized to repay the flash loan. " +
+      "Returns RecipeExecutor calldata for a Safe, or DSProxy.execute calldata. " +
+      "UNSIGNED. This tool does not simulate, sign, submit, hold keys, or move funds. " +
+      "Liquity V2, Maker, Sky, and Aave V4 are listed as contract coverage and are not encoded. " +
+      "Run where_is_cheaper first. This draft does not check health factor.",
+    inputSchema: {
+      smartWallet: z.string().describe("The user's own DSProxy or Safe address. Calldata is for this wallet to execute."),
+      walletKind: z.enum(["safe", "dsproxy"]).default("safe").describe("safe sends calldata to RecipeExecutor. dsproxy wraps it in execute()."),
+      source: z.enum(["aave-v3", "aave-v3-lido", "aave-v3-etherfi", "spark"]).describe("Market to repay and withdraw."),
+      destination: z.enum([
+        "aave-v3", "aave-v3-lido", "aave-v3-etherfi", "spark",
+        "compound-v3", "morpho-blue", "fluid-t1",
+        "liquity-v2", "maker", "sky", "aave-v4",
+      ]).describe("Market to open. liquity-v2, maker, sky, and aave-v4 return a coverage reason and no calldata."),
+      collateral: z.array(z.object({
+        symbol: z.string(),
+        amount: z.string().describe("Whole-token amount, for the record. The withdraw uses the full balance."),
+        assetId: z.number().int().min(0).max(65535).optional().describe("Aave/Spark reserve id. Read from the pool when omitted."),
+      })).min(1).max(8),
+      debt: z.object({
+        symbol: z.string(),
+        amount: z.string().describe("Whole-token debt. The flash loan is this amount plus debtBufferBps."),
+        assetId: z.number().int().min(0).max(65535).optional(),
+      }),
+      debtBufferBps: z.number().int().min(0).max(100).default(10)
+        .describe("Extra flash-loan size in basis points. Default 10. The new debt is larger by this buffer."),
+      morphoMarket: z.object({
+        loanToken: z.string(),
+        collateralToken: z.string(),
+        oracle: z.string(),
+        irm: z.string(),
+        lltv: z.string().describe("LLTV wad, 1e18 = 100%."),
+      }).optional().describe("Required for morpho-blue. Do not invent these; copy them from a Morpho market read."),
+      fluidVault: z.string().optional().describe("Fluid Vault T1 address. Required for fluid-t1."),
+    },
+  },
+  async (args) => {
+    try {
+      return textResult(await draftDefiSaverRecipe(args));
+    } catch (error) {
+      return errorResult(error);
+    }
+  }
+);
+
+server.registerPrompt(
+  "where_is_cheaper",
+  {
+    description:
+      "Compare an Aave Ethereum position with Spark, Compound v3, Morpho, Fluid, Liquity, Maker, and Sky, and say if a move is actually cheaper",
+    argsSchema: {
+      userAddress: z.string().describe("Wallet address (0x...)"),
+    },
+  },
+  ({ userAddress }) => ({
+    messages: [
+      {
+        role: "user" as const,
+        content: {
+          type: "text" as const,
+          text: `Where is this Aave position cheaper? Wallet: ${userAddress}.
+1. Call where_is_cheaper with userAddress "${userAddress}" and chain "ethereum".
+2. Read suggestion first. Quote its text only when recommendMove is true. Otherwise say no move is recommended and why.
+3. Use suggestions for cheaper borrows that fail the health-factor buffer or lose collateral yield. Use blocked for markets that do not accept the collateral, cannot cover the debt at max LTV, or lack liquidity.
+4. otherDebtAsset is a different token (BOLD on Liquity V2, DAI on Maker). Do not call that a saving on the current debt asset.
+5. referenceRates are supply products (Morpho vaults, Fluid lending, Sky Savings Rate). Do not move collateral that is backing a borrow into a vault.
+6. If a source status is unavailable, or a gap says a risk parameter was missing, say so. Do not fill in a rate.
+7. A move is encoded only by draft_defisaver_recipe, and only after the user asks. That calldata is unsigned. Do not sign or send it.`
+        },
+      },
+    ],
+  })
+);
 
 // ---------------------------------------------------------------------------
 // Start server
