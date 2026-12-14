@@ -79,6 +79,15 @@ const ARGS = {
   get_live_reserve_detail: { chain: CHAIN, assetAddress: USDC },
   get_v3_position_risk: { chain: CHAIN, userAddress: "0xa6f8509C623e23019f52F8E5d7776Ca05641c359" },
   compare_aave_rates: { symbols: ["USDC"], side: "borrow", minLiquidityUsd: 100000 },
+  where_is_cheaper: { userAddress: "0xa6f8509C623e23019f52F8E5d7776Ca05641c359", chain: "ethereum" },
+  draft_defisaver_recipe: {
+    smartWallet: "0x1111111111111111111111111111111111111111",
+    walletKind: "safe",
+    source: "aave-v3",
+    destination: "spark",
+    collateral: [{ symbol: "WETH", amount: "1", assetId: 0 }],
+    debt: { symbol: "USDC", amount: "1000", assetId: 1 },
+  },
   note_finding: { text: "smoke-test finding" },
   get_session_state: {},
   list_findings: {},
@@ -143,7 +152,7 @@ const EXPECT_DATA = new Set([
   "get_v4_protocol_history", "get_v4_hub_flows",
   "get_v4_recent_liquidations", "get_v4_hub_assets", "get_v4_config_changes", "get_v4_hub_daily_flows",
   "get_v4_loan_swaps", "get_v4_loan_swap_stats", "get_oracle_status",
-  "compare_aave_rates",
+  "compare_aave_rates", "where_is_cheaper", "draft_defisaver_recipe",
 ]);
 
 /** Tools that cannot pass right now, with the reason. Keeps the run green
@@ -216,7 +225,7 @@ for (const t of tools) {
   if (!HAS_KEY && NEEDS_KEY.has(name)) { skip++; console.log(`SKIP  ${name} (needs GRAPH_API_KEY)`); continue; }
   if (!HAS_RPC && RPC_TOOLS.has(name)) { skip++; console.log(`SKIP  ${name} (needs a reachable RPC — set ETHEREUM_RPC_URL)`); continue; }
 
-  const r = await send(id++, "tools/call", { name, arguments: args });
+  const r = await send(id++, "tools/call", { name, arguments: args }, name === "where_is_cheaper" ? 90000 : 60000);
   const text = (r.result?.content ?? []).map((c) => c.text ?? "").join("");
   let verdict;
   if (r.__timeout) verdict = "TIMEOUT";
