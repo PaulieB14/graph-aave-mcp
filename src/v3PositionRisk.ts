@@ -22,10 +22,9 @@ import {
   AaveV3Polygon,
 } from "@aave-dao/aave-address-book";
 import { getAddress, parseAbi, type PublicClient } from "viem";
-import { queryChain } from "./graphClient.js";
+import { CHAINS, queryConfiguredChain } from "./subgraphs.js";
 import { rayToAPY, rayToApyNumber } from "./rates.js";
 import { rpcClientFor, RPC_CHAINS, rpcHint, withRpcRetry } from "./rpcClient.js";
-import { CHAINS } from "./subgraphs.js";
 
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
 
@@ -984,7 +983,7 @@ async function compareSubgraphPrices(
     }
   }`;
   try {
-    const data = (await queryChain(cfg.subgraphId, query)) as {
+    const data = (await queryConfiguredChain(cfg, query)) as {
       reserves?: { symbol: string; underlyingAsset: string; price?: { priceInEth?: string } }[];
     };
     const byAddress = new Map<string, number>();

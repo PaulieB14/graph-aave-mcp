@@ -37,6 +37,25 @@ export function derivedAvailableRaw(reserve: Record<string, unknown>): bigint | 
   return a > debt ? a - debt : 0n;
 }
 
+/**
+ * Avalanche V2 subgraph: `totalLiquidity` and `totalDeposits` are negative on
+ * some reserves (USDC.e, WAVAX, USDT.e, DAI.e). Those fields are not market size.
+ * Reported TVL is available cash plus outstanding debt
+ * (availableLiquidity + totalCurrentVariableDebt + totalPrincipalStableDebt).
+ */
+export function tvlFromAvailablePlusDebtRaw(reserve: Record<string, unknown>): bigint | null {
+  const available = toBig(reserve["availableLiquidity"]);
+  const variable = toBig(reserve["totalCurrentVariableDebt"]);
+  if (available == null || variable == null) return null;
+  const stable = toBig(reserve["totalPrincipalStableDebt"]) ?? 0n;
+  return available + variable + stable;
+}
+
+const AVALANCHE_V2_TVL_NOTE =
+  "Avalanche V2 totalLiquidity and totalDeposits are negative on some reserves " +
+  "(USDC.e, WAVAX, USDT.e, DAI.e). Reported TVL is availableLiquidity + variable debt + stable debt. " +
+  "Raw totalLiquidity is unchanged.";
+
 export function availableRawUnits(
   reserve: Record<string, unknown>
 ): { units: string; source: string } | null {
@@ -79,12 +98,20 @@ export function attachSubgraphMeta<T>(data: T, fetchedAtMs = Date.now()): T {
   return { ...(data as object), _freshness: freshness } as T;
 }
 
+export interface AnnotateOptions {
+  /**
+   * Avalanche V2 only. Report TVL from availableLiquidity + total debt
+   * instead of totalLiquidity / totalDeposits.
+   */
+  tvlFromAvailablePlusDebt?: boolean;
+}
+
 /**
  * Annotate reserve rows in place: data-quality warnings plus a
  * `_humanReadable` block. `availableLiquidity` there is derived
  * (aToken − debt). `supplyAPY` / `variableBorrowAPY` are compounded.
  */
-export function annotateReserves(data: unknown): unknown {
+export function annotateReserves(data: unknown, opts?: AnnotateOptions): unknown {
   if (!data || typeof data !== "object") return data;
   const d = data as Record<string, unknown>;
 
@@ -108,13 +135,23 @@ export function annotateReserves(data: unknown): unknown {
 
     if (rawLiq !== undefined) {
       const liq = Number(rawLiq);
+      const depositsRaw = reserve["totalDeposits"];
+      const depositsNeg = typeof depositsRaw === "string" && Number(depositsRaw) < 0;
       if (!isNaN(liq) && liq < 0) {
         const humanLiq = (liq / Math.pow(10, decimals)).toFixed(2);
-        warnings.push(
-          `NEGATIVE_LIQUIDITY (${humanLiq}): debt exceeds deposits — ` +
-          `accounting artifact from token migration or interest accrual timing. ` +
-          `Do not treat this as real TVL.`
-        );
+        if (opts?.tvlFromAvailablePlusDebt) {
+          warnings.push(
+            `UNRELIABLE_TVL_FIELDS (${humanLiq}${depositsNeg ? "; totalDeposits also negative" : ""}): ` +
+            `subgraph totalLiquidity and totalDeposits are not market size on this chain. ` +
+            `Reported TVL is availableLiquidity + variable debt + stable debt.`
+          );
+        } else {
+          warnings.push(
+            `NEGATIVE_LIQUIDITY (${humanLiq}): debt exceeds deposits — ` +
+            `accounting artifact from token migration or interest accrual timing. ` +
+            `Do not treat this as real TVL.`
+          );
+        }
       }
     }
 
@@ -185,7 +222,21 @@ export function annotateReserves(data: unknown): unknown {
         h["utilization"] = (!isNaN(u) && u >= 0 && u <= 1)
           ? (u * 100).toFixed(1) + "%" : "anomalous (see _dataQualityWarnings)";
       }
-      if (liqRaw !== undefined) h["totalLiquidity"] = humanAmount(liqRaw, decimals, symbol);
+      if (opts?.tvlFromAvailablePlusDebt) {
+        const computed = tvlFromAvailablePlusDebtRaw(reserve);
+        if (computed != null) {
+          h["totalLiquidity"] = humanAmount(computed.toString(), decimals, symbol);
+          h["totalLiquiditySource"] = "availableLiquidity + variable debt + stable debt";
+          reserve["reportedTvl"] = computed.toString();
+          if (liqRaw !== undefined && liqRaw !== computed.toString()) {
+            h["totalLiquiditySubgraphRaw"] = humanAmount(liqRaw, decimals, symbol);
+          }
+        } else if (liqRaw !== undefined) {
+          h["totalLiquidity"] = humanAmount(liqRaw, decimals, symbol);
+        }
+      } else if (liqRaw !== undefined) {
+        h["totalLiquidity"] = humanAmount(liqRaw, decimals, symbol);
+      }
 
       const avail = availableRawUnits(reserve);
       if (avail) {
@@ -215,5 +266,42 @@ export function annotateReserves(data: unknown): unknown {
       `Flagged: ${flagged.join(", ")}`;
   }
 
+  if (opts?.tvlFromAvailablePlusDebt) d["_tvlNote"] = AVALANCHE_V2_TVL_NOTE;
+
+  return d;
+}
+
+/** Highest reported TVL first. Used when subgraph totalLiquidity is not market size. */
+export function sortByReportedTvl(data: unknown): unknown {
+  if (!data || typeof data !== "object") return data;
+  const reserves = (data as { reserves?: unknown }).reserves;
+  if (!Array.isArray(reserves)) return data;
+  reserves.sort((a, b) => {
+    const av = toBig((a as Record<string, unknown>)["reportedTvl"]) ?? 0n;
+    const bv = toBig((b as Record<string, unknown>)["reportedTvl"]) ?? 0n;
+    if (av === bv) return 0;
+    return av > bv ? -1 : 1;
+  });
+  return data;
+}
+
+/**
+ * Rate-history rows keep raw totalLiquidity. `tvl` is availableLiquidity + debt
+ * for Avalanche V2, where totalLiquidity and totalDeposits go negative.
+ */
+export function attachAvailablePlusDebtTvl(data: unknown): unknown {
+  if (!data || typeof data !== "object") return data;
+  const d = data as Record<string, unknown>;
+  const items = d["reserveParamsHistoryItems"];
+  if (!Array.isArray(items)) return data;
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    const row = item as Record<string, unknown>;
+    const tvl = tvlFromAvailablePlusDebtRaw(row);
+    if (tvl == null) continue;
+    row["tvl"] = tvl.toString();
+    row["tvlSource"] = "availableLiquidity + variable debt + stable debt";
+  }
+  d["_tvlNote"] = AVALANCHE_V2_TVL_NOTE;
   return d;
 }

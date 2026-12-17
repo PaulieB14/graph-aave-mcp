@@ -1,14 +1,26 @@
+import { queryChain, querySubgraphId } from "./graphClient.js";
+
 export interface ChainConfig {
   name: string;
   chain: string;
   version: string;
   subgraphId: string;
+  /**
+   * How `subgraphId` is queried. "subgraph" uses gateway /subgraphs/id/ (follows
+   * republishes). Default "deployment" uses /deployments/id/ (pinned IPFS hash).
+   */
+  idKind?: "subgraph" | "deployment";
   queries30d: number;
   description: string;
   keyEntities: string[];
   isGovernance?: boolean;
   hasIsPaused?: boolean; // false = V2-style schema, no isPaused field
   isMessari?: boolean;   // true = Messari standardized schema (markets, not reserves)
+  /**
+   * Avalanche V2: totalLiquidity and totalDeposits are negative on some reserves
+   * (USDC.e, WAVAX, USDT.e, DAI.e). Reported TVL is availableLiquidity + total debt.
+   */
+  tvlFromAvailablePlusDebt?: boolean;
 }
 
 // All subgraph IDs sourced directly from The Graph — sorted by 30-day query volume.
@@ -111,14 +123,17 @@ export const CHAINS: Record<string, ChainConfig> = {
     name: "AAVE Protocol V3 Avalanche",
     chain: "Avalanche",
     version: "v3",
-    subgraphId: "QmXhWmYZyEr8PGEic8F739wVqvMYxHLD7jke69RXmwQU95",
+    // Subgraph ID, not a pinned deployment. Gateway resolves /subgraphs/id/.
+    // Verified deployment at registration: QmdDSA73QkFAvRZqtRoHgLvxonuSZTuJhoWkmBtEdVuTmz.
+    subgraphId: "2h9woxy8RTjHu1HJsCEnmzpPHFArU33avmUh4f71JpVn",
+    idKind: "subgraph",
     queries30d: 1_200_000,
     description:
-      "AAVE V3 on Avalanche — 1.2M queries/30d. AVAX ecosystem lending markets.",
+      "AAVE V3 on Avalanche (AVAX C-Chain) — 1.2M queries/30d. " +
+      "Official aave/protocol-subgraphs schema, queried by subgraph ID.",
     keyEntities: [
       "reserve / userReserve / borrow / supply / repay / liquidationCall / flashLoan",
     ],
-    hasIsPaused: false,
   },
   "polygon-v2": {
     name: "Aave V2 Matic (Polygon)",
@@ -138,15 +153,21 @@ export const CHAINS: Record<string, ChainConfig> = {
     name: "AAVE Protocol V2 Avalanche",
     chain: "Avalanche",
     version: "v2",
-    subgraphId: "QmdDSA73QkFAvRZqtRoHgLvxonuSZTuJhoWkmBtEdVuTmz",
+    // Subgraph ID, not a pinned deployment. Gateway resolves /subgraphs/id/.
+    // Verified deployment at registration: QmXhWmYZyEr8PGEic8F739wVqvMYxHLD7jke69RXmwQU95.
+    subgraphId: "EZvK18pMhwiCjxwesRLTg81fP33WnR6BnZe5Cvma3H1C",
+    idKind: "subgraph",
     queries30d: 133_000,
     description:
-      "AAVE V2 on Avalanche — 133K queries/30d. Legacy V2 deployment. " +
-      "NOTE: uses 'deposit' entity instead of 'supply'.",
+      "AAVE V2 on Avalanche (AVAX C-Chain) — 133K queries/30d. Legacy V2 deployment. " +
+      "NOTE: uses 'deposit' entity instead of 'supply'. " +
+      "totalLiquidity and totalDeposits are negative on some reserves (USDC.e, WAVAX, USDT.e, DAI.e); " +
+      "reported TVL is availableLiquidity + total debt.",
     keyEntities: [
       "reserve / userReserve / borrow / deposit (NOT supply) / repay / liquidationCall / flashLoan",
     ],
     hasIsPaused: false,
+    tvlFromAvailablePlusDebt: true,
   },
   fantom: {
     name: "AAVE Protocol V3 Fantom",
@@ -189,3 +210,15 @@ export const CHAIN_NAMES = Object.keys(CHAINS) as [string, ...string[]];
 export const LENDING_CHAIN_NAMES = Object.keys(CHAINS).filter(
   (k) => !CHAINS[k].isGovernance
 ) as [string, ...string[]];
+
+/** Query a configured chain. Subgraph IDs follow republishes; deployment IDs stay pinned. */
+export function queryConfiguredChain(
+  cfg: ChainConfig,
+  query: string,
+  variables?: Record<string, unknown>
+): Promise<unknown> {
+  if (cfg.idKind === "subgraph") {
+    return querySubgraphId(cfg.subgraphId, query, variables);
+  }
+  return queryChain(cfg.subgraphId, query, variables);
+}
