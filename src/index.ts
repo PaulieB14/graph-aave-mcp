@@ -4,11 +4,16 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { createRequire } from "node:module";
 import { z } from "zod";
-import { queryChain } from "./graphClient.js";
 import { humanAmount } from "./format.js";
 import { rayToApyNumber } from "./rates.js";
-import { annotateReserves, attachSubgraphMeta, availableRawUnits } from "./reserveAnnotate.js";
-import { CHAINS, CHAIN_NAMES, LENDING_CHAIN_NAMES } from "./subgraphs.js";
+import {
+  annotateReserves,
+  attachAvailablePlusDebtTvl,
+  attachSubgraphMeta,
+  availableRawUnits,
+  sortByReportedTvl,
+} from "./reserveAnnotate.js";
+import { CHAINS, CHAIN_NAMES, LENDING_CHAIN_NAMES, queryConfiguredChain } from "./subgraphs.js";
 import {
   LIQUIDATION_RISK_CHAINS,
   RISK_CHAIN_NAMES,
@@ -391,6 +396,7 @@ server.registerTool(
         chain: cfg.chain,
         version: cfg.version,
         subgraphId: cfg.subgraphId,
+        idKind: cfg.idKind ?? "deployment",
         queries30d: cfg.queries30d,
         isGovernance: cfg.isGovernance ?? false,
         description: cfg.description,
@@ -417,6 +423,8 @@ server.registerTool(
       "supplyAPR is the linear ray/1e27 figure. " +
       "_humanReadable.availableLiquidity is derived (aToken supply − variable − stable debt), " +
       "not the subgraph's raw availableLiquidity. _freshness.lagSeconds is wall-clock lag vs _meta.block.timestamp. " +
+      "On Avalanche V2, _humanReadable.totalLiquidity is availableLiquidity + total debt, " +
+      "because subgraph totalLiquidity and totalDeposits are negative on some reserves. " +
       "Ideal for: 'What assets can I lend on Arbitrum?', 'What is USDC supply rate on Base?', " +
       "'Show me all AAVE V3 markets on Polygon'. " +
       "SIZE: unfiltered this returns every active reserve (~28k tokens on Ethereum). " +
@@ -482,7 +490,7 @@ server.registerTool(
             rates { side type rate }
           }
         }`;
-        const data = await queryChain(cfg.subgraphId, query);
+        const data = await queryConfiguredChain(cfg, query);
         return textResult(
           shapeReserves(annotateReserves(attachSubgraphMeta(data)), { symbols, limit, compact })
         );
@@ -521,9 +529,16 @@ server.registerTool(
           vToken { id }
         }
       }`;
-      const data = await queryChain(cfg.subgraphId, query);
+      const data = await queryConfiguredChain(cfg, query);
+      const annotated = annotateReserves(attachSubgraphMeta(data), {
+        tvlFromAvailablePlusDebt: cfg.tvlFromAvailablePlusDebt,
+      });
       return textResult(
-        shapeReserves(annotateReserves(attachSubgraphMeta(data)), { symbols, limit, compact })
+        shapeReserves(cfg.tvlFromAvailablePlusDebt ? sortByReportedTvl(annotated) : annotated, {
+          symbols,
+          limit,
+          compact,
+        })
       );
     } catch (error) {
       return errorResult(error);
@@ -545,7 +560,8 @@ server.registerTool(
       "lifetime stats (total borrows/repayments/liquidations), and token addresses. " +
       "_humanReadable.*APY is compounded (Aave UI style). Raw liquidityRate stays RAY APR. " +
       "_humanReadable.availableLiquidity is aToken supply minus debt. " +
-      "_freshness.lagSeconds is wall-clock lag versus _meta.block.timestamp.",
+      "_freshness.lagSeconds is wall-clock lag versus _meta.block.timestamp. " +
+      "On Avalanche V2, _humanReadable.totalLiquidity is availableLiquidity + total debt.",
     inputSchema: {
       chain: z.enum(LENDING_CHAIN_NAMES).describe("Chain identifier"),
       symbol: z
@@ -579,7 +595,7 @@ server.registerTool(
             rates { side type rate }
           }
         }`;
-        const data = await queryChain(cfg.subgraphId, query);
+        const data = await queryConfiguredChain(cfg, query);
         return textResult(annotateReserves(attachSubgraphMeta(data)));
       }
 
@@ -624,8 +640,12 @@ server.registerTool(
           lifetimeFlashLoans
         }
       }`;
-      const data = await queryChain(cfg.subgraphId, query);
-      return textResult(annotateReserves(attachSubgraphMeta(data)));
+      const data = await queryConfiguredChain(cfg, query);
+      return textResult(
+        annotateReserves(attachSubgraphMeta(data), {
+          tvlFromAvailablePlusDebt: cfg.tvlFromAvailablePlusDebt,
+        })
+      );
     } catch (error) {
       return errorResult(error);
     }
@@ -702,7 +722,7 @@ server.registerTool(
           unclaimedRewards${eModeField}
         }
       }`;
-      const data = await queryChain(cfg.subgraphId, query);
+      const data = await queryConfiguredChain(cfg, query);
       return textResult(computePositionDashboard(data));
     } catch (error) {
       return errorResult(error);
@@ -762,7 +782,7 @@ server.registerTool(
           currentStableDebt
         }
       }`;
-      const data = (await queryChain(cfg.subgraphId, query)) as {
+      const data = (await queryConfiguredChain(cfg, query)) as {
         userReserves: Array<{
           reserve: {
             symbol: string;
@@ -902,7 +922,7 @@ server.registerTool(
             amountUSD
           }
         }`;
-        const data = await queryChain(cfg.subgraphId, query);
+        const data = await queryConfiguredChain(cfg, query);
         return textResult(data);
       }
 
@@ -926,7 +946,7 @@ server.registerTool(
           referrer
         }
       }`;
-      const data = await queryChain(cfg.subgraphId, query);
+      const data = await queryConfiguredChain(cfg, query);
       return textResult(data);
     } catch (error) {
       return errorResult(error);
@@ -991,7 +1011,7 @@ server.registerTool(
             amountUSD
           }
         }`;
-        const data = await queryChain(cfg.subgraphId, query);
+        const data = await queryConfiguredChain(cfg, query);
         return textResult(data);
       }
 
@@ -1009,7 +1029,7 @@ server.registerTool(
           referrer
         }
       }`;
-      const data = await queryChain(cfg.subgraphId, query);
+      const data = await queryConfiguredChain(cfg, query);
       return textResult(data);
     } catch (error) {
       return errorResult(error);
@@ -1070,7 +1090,7 @@ server.registerTool(
             profitUSD
           }
         }`;
-        const data = await queryChain(cfg.subgraphId, query);
+        const data = await queryConfiguredChain(cfg, query);
         return textResult(data);
       }
 
@@ -1094,7 +1114,7 @@ server.registerTool(
           principalAmount
         }
       }`;
-      const data = await queryChain(cfg.subgraphId, query);
+      const data = await queryConfiguredChain(cfg, query);
       return textResult(data);
     } catch (error) {
       return errorResult(error);
@@ -1152,7 +1172,7 @@ server.registerTool(
             amountUSD
           }
         }`;
-        const data = await queryChain(cfg.subgraphId, query);
+        const data = await queryConfiguredChain(cfg, query);
         return textResult(data);
       }
 
@@ -1175,7 +1195,7 @@ server.registerTool(
           amount${useATokensField}
         }
       }`;
-      const data = await queryChain(cfg.subgraphId, query);
+      const data = await queryConfiguredChain(cfg, query);
       return textResult(data);
     } catch (error) {
       return errorResult(error);
@@ -1222,7 +1242,7 @@ server.registerTool(
             feeAmount
           }
         }`;
-        const data = await queryChain(cfg.subgraphId, query);
+        const data = await queryConfiguredChain(cfg, query);
         return textResult(data);
       }
 
@@ -1237,7 +1257,7 @@ server.registerTool(
           totalFee${v3Fields}
         }
       }`;
-      const data = await queryChain(cfg.subgraphId, query);
+      const data = await queryConfiguredChain(cfg, query);
       return textResult(data);
     } catch (error) {
       return errorResult(error);
@@ -1257,6 +1277,7 @@ server.registerTool(
       "'What was the utilization rate last week?'. " +
       "Returns timestamped snapshots of: liquidityRate, variableBorrowRate, stableBorrowRate, " +
       "utilizationRate, availableLiquidity, totalLiquidity, totalCurrentVariableDebt. " +
+      "On Avalanche V2, each snapshot's tvl is availableLiquidity + total debt; raw totalLiquidity can be negative. " +
       "Rates are RAY APR (1e27). Compounded APY is ((1 + apr/31536000)^31536000 - 1). " +
       "Get the reserve ID from get_aave_reserves (the 'id' field = underlyingAsset + poolAddress).",
     inputSchema: {
@@ -1297,10 +1318,11 @@ server.registerTool(
             rates { side type rate }
           }
         }`;
-        const data = await queryChain(cfg.subgraphId, query);
+        const data = await queryConfiguredChain(cfg, query);
         return textResult(data);
       }
 
+      const stableDebtField = cfg.tvlFromAvailablePlusDebt ? "\n          totalPrincipalStableDebt" : "";
       const query = `{
         reserveParamsHistoryItems(
           first: ${first},
@@ -1315,11 +1337,11 @@ server.registerTool(
           utilizationRate
           availableLiquidity
           totalLiquidity
-          totalCurrentVariableDebt
+          totalCurrentVariableDebt${stableDebtField}
         }
       }`;
-      const data = await queryChain(cfg.subgraphId, query);
-      return textResult(data);
+      const data = await queryConfiguredChain(cfg, query);
+      return textResult(cfg.tvlFromAvailablePlusDebt ? attachAvailablePlusDebtTvl(data) : data);
     } catch (error) {
       return errorResult(error);
     }
@@ -1390,7 +1412,7 @@ server.registerTool(
       const settled = await Promise.allSettled(
         chains.map(async (chainKey) => {
           const cfg = CHAINS[chainKey];
-          const data = await queryChain(cfg.subgraphId, query);
+          const data = await queryConfiguredChain(cfg, query);
           return { chainKey, cfg, data };
         })
       );
@@ -1438,7 +1460,10 @@ server.registerTool(
           const availLiqUSD = priceUSD > 0 ? availTokens * priceUSD : 0;
 
           let warning: string | undefined;
-          if (totalLiq < 0) {
+          // Avalanche V2 totalLiquidity/totalDeposits go negative on some reserves.
+          // TVL is not taken from those fields, so a negative totalLiquidity is not
+          // a reason to drop the market. Utilization still comes from the subgraph.
+          if (totalLiq < 0 && !cfg.tvlFromAvailablePlusDebt) {
             warning = "NEGATIVE_LIQUIDITY — accounting artifact from token migration";
           } else if (util > 1.0) {
             warning = `OVER_UTILIZED (${(util * 100).toFixed(0)}%) — accounting artifact`;
@@ -1571,7 +1596,7 @@ server.registerTool(
           }
         }
       }`;
-      const data = await queryChain(cfg.subgraphId, query);
+      const data = await queryConfiguredChain(cfg, query);
       return textResult(data);
     } catch (error) {
       return errorResult(error);
@@ -1609,7 +1634,7 @@ server.registerTool(
           againstVotes
         }
       }`;
-      const data = await queryChain(cfg.subgraphId, query);
+      const data = await queryConfiguredChain(cfg, query);
       return textResult(data);
     } catch (error) {
       return errorResult(error);
@@ -1643,7 +1668,7 @@ server.registerTool(
   async ({ chain, query, variables }) => {
     try {
       const cfg = CHAINS[chain];
-      const data = await queryChain(cfg.subgraphId, query, variables);
+      const data = await queryConfiguredChain(cfg, query, variables);
       return textResult(data);
     } catch (error) {
       return errorResult(error);
@@ -1680,7 +1705,7 @@ server.registerTool(
           }
         }
       }`;
-      const data = await queryChain(cfg.subgraphId, query);
+      const data = await queryConfiguredChain(cfg, query);
       return textResult(data);
     } catch (error) {
       return errorResult(error);
@@ -2273,7 +2298,7 @@ server.registerPrompt(
 1. Call list_aave_chains to confirm chain metadata and 30d query volume
 2. Call get_aave_reserves(chain="${chain}") to get all active markets
 3. Read _humanReadable.supplyAPY and variableBorrowAPY (compounded to match the Aave UI). Raw rates are RAY APR.
-4. Identify: top 5 reserves by totalLiquidity, highest supply APY assets, highest borrow APY assets
+4. Identify: top 5 reserves by _humanReadable.totalLiquidity (on Avalanche V2 this is available liquidity + debt, because subgraph totalLiquidity and totalDeposits can be negative), highest supply APY assets, highest borrow APY assets
 5. Call get_recent_borrows(chain="${chain}", first=10) for latest borrowing activity
 6. Call get_aave_liquidations(chain="${chain}", first=5) to check recent liquidations
 7. Summarize: protocol TVL, top markets, rate opportunities, and recent activity highlights`,

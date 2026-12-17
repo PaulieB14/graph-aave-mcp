@@ -150,6 +150,8 @@ Free Graph API key: [thegraph.com/studio](https://thegraph.com/studio/) (100K qu
 | Fantom | V3 (Messari) | 13K |
 | Ethereum | Governance V3 | 486K |
 
+Avalanche V3 and V2 are queried by subgraph ID (`https://gateway.thegraph.com/api/subgraphs/id/…` with `GRAPH_API_KEY`), so a republish stays current. V3 is `2h9woxy8RTjHu1HJsCEnmzpPHFArU33avmUh4f71JpVn`. V2 is `EZvK18pMhwiCjxwesRLTg81fP33WnR6BnZe5Cvma3H1C`. On Avalanche V2, `totalLiquidity` and `totalDeposits` are negative for USDC.e, WAVAX, USDT.e, and DAI.e; reserve tools report TVL as available liquidity plus total debt.
+
 ---
 
 ## Liquidation Risk Tools (NEW)
