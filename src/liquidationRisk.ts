@@ -1,45 +1,64 @@
 /**
- * Aave Liquidation Risk subgraph client — 5 chains
+ * Aave liquidation risk client — 5 chains, queried by permanent subgraph ID.
  *
- * Schema entities: Position, LiquidationCall, HealthFactorSnapshot, RiskAlert, ProtocolStats
- * Developer: 0x967c-20a189 — actively queried (~83K/month combined)
+ * Gateway path is `/subgraphs/id/<id>` via `querySubgraphId`. `GRAPH_API_KEY`
+ * is sent in the Authorization header by the shared gateway client, never in
+ * the URL. The gateway follows republishes, so an upgrade (including
+ * @iban_ginto's Risk Intelligence V5, once syncing completes) is picked up
+ * without a code change.
+ *
+ * Risk Intelligence V5 keeps the original entities and field names:
+ * positions, protocolStats_collection, riskAlerts, liquidationCalls,
+ * healthFactorSnapshots.
  */
 
-import { queryChain } from "./graphClient.js";
+import { querySubgraphId } from "./graphClient.js";
 
-// ── Subgraph IPFS hashes per chain ──────────────────────────────────────────
+// ── Permanent subgraph IDs per chain (gateway /subgraphs/id/) ───────────────
 export const LIQUIDATION_RISK_CHAINS: Record<
   string,
-  { name: string; chain: string; subgraphId: string; queries30d: number }
+  {
+    name: string;
+    chain: string;
+    subgraphId: string;
+    /** Gateway resolves /subgraphs/id/ and follows republishes. */
+    idKind: "subgraph";
+    queries30d: number;
+  }
 > = {
   "risk-ethereum": {
-    name: "Aave Liquidation Risk — Ethereum",
+    name: "Aave V3 and Compound V3 Risk Intelligence — Ethereum",
     chain: "Ethereum",
-    subgraphId: "QmUJCuxmCLCUbHW6oBX8BSKisnkokM41dLeuVD5ubo5CfF",
+    subgraphId: "AQhBTEUat8EKFz7sntqTo3fMYusJ3BbQbi4uGiwT5oD3",
+    idKind: "subgraph",
     queries30d: 21_100,
   },
   "risk-arbitrum": {
-    name: "Aave Liquidation Risk — Arbitrum",
+    name: "Risk Intelligence — Arbitrum",
     chain: "Arbitrum",
-    subgraphId: "QmSVwjmTndhr4f76P7W7aaqVpt9nVRs9ABtmpbZ72NSVoA",
+    subgraphId: "C4EGD574KuKV8GeAnaTkwjQ5fRtZYAMBMFSyimRXijqY",
+    idKind: "subgraph",
     queries30d: 19_300,
   },
   "risk-base": {
-    name: "Aave Liquidation Risk — Base",
+    name: "Risk Intelligence — Base",
     chain: "Base",
-    subgraphId: "QmUWapvvoF83wkgkzsBFUm7fHqkEf3r2DkZj1x8fFdLyMx",
+    subgraphId: "Bf9yBDX9XrpNXLkfktdaSYBbfswdxcFkXzdMmBvL83SF",
+    idKind: "subgraph",
     queries30d: 16_200,
   },
   "risk-polygon": {
-    name: "Aave Liquidation Risk — Polygon",
+    name: "Risk Intelligence — Polygon",
     chain: "Polygon",
-    subgraphId: "QmdGnjVymZXfUxj2q4k874Vq17URRy1MQ7uQCc5gyKPDCK",
+    subgraphId: "FBVyahKnFFc1b6E7CpRHK59whHta3AkLCAgqfpReXAvK",
+    idKind: "subgraph",
     queries30d: 13_200,
   },
   "risk-optimism": {
-    name: "Aave Liquidation Risk — Optimism",
+    name: "Risk Intelligence — Optimism",
     chain: "Optimism",
-    subgraphId: "QmNsrUebKCxDu8sSW1HdJSubqAazHDuHYHYEzZCb6zfNPE",
+    subgraphId: "9hdBacnHPDmiMCNjdFUcPFgGcPPnYWrofsKvqjoEvcKu",
+    idKind: "subgraph",
     queries30d: 13_000,
   },
 };
@@ -55,6 +74,11 @@ function riskSubgraphId(chain: string): string {
   const cfg = LIQUIDATION_RISK_CHAINS[chain];
   if (!cfg) throw new Error(`Unknown liquidation risk chain: ${chain}`);
   return cfg.subgraphId;
+}
+
+/** Query a risk chain by permanent subgraph ID (`/subgraphs/id/`). */
+function queryRiskChain(chain: string, query: string): Promise<unknown> {
+  return querySubgraphId(riskSubgraphId(chain), query);
 }
 
 /** Positions at risk — filterable by riskLevel, ordered by riskScore desc */
@@ -83,7 +107,7 @@ export async function getAtRiskPositions(
       lastUpdatedTimestamp
     }
   }`;
-  return queryChain(riskSubgraphId(chain), query);
+  return queryRiskChain(chain, query);
 }
 
 /** Single user's positions across all reserves on a chain */
@@ -107,7 +131,7 @@ export async function getUserRiskPositions(
       lastUpdatedTimestamp
     }
   }`;
-  return queryChain(riskSubgraphId(chain), query);
+  return queryRiskChain(chain, query);
 }
 
 /** Protocol-wide risk stats (total/danger/warning/critical counts).
@@ -126,7 +150,7 @@ export async function getProtocolRiskStats(chain: string): Promise<unknown> {
       lastUpdated
     }
   }`;
-  return queryChain(riskSubgraphId(chain), query);
+  return queryRiskChain(chain, query);
 }
 
 /** Recent risk alerts — health factor transitions */
@@ -152,7 +176,7 @@ export async function getRiskAlerts(
       timestamp
     }
   }`;
-  return queryChain(riskSubgraphId(chain), query);
+  return queryRiskChain(chain, query);
 }
 
 /** Historical liquidation events from the risk subgraph */
@@ -180,7 +204,7 @@ export async function getRiskLiquidations(
       transactionHash
     }
   }`;
-  return queryChain(riskSubgraphId(chain), query);
+  return queryRiskChain(chain, query);
 }
 
 /** Health factor history for a user */
@@ -207,7 +231,7 @@ export async function getHealthFactorHistory(
       timestamp
     }
   }`;
-  return queryChain(riskSubgraphId(chain), query);
+  return queryRiskChain(chain, query);
 }
 
 /** Cross-chain risk summary — queries all 5 chains in parallel.

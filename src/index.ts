@@ -1714,7 +1714,7 @@ server.registerTool(
 );
 
 // ===========================================================================
-// LIQUIDATION RISK TOOLS — 5 chains via dedicated risk subgraphs
+// LIQUIDATION RISK TOOLS — 5 chains via permanent subgraph IDs (/subgraphs/id/)
 // ===========================================================================
 
 // ---------------------------------------------------------------------------
@@ -1936,8 +1936,9 @@ server.registerTool(
   "list_risk_chains",
   {
     description:
-      "List all available liquidation risk subgraph chains with their " +
-      "names, networks, subgraph IDs, and 30-day query volumes. " +
+      "List all available liquidation risk chains with their names, networks, " +
+      "permanent subgraph IDs (gateway /subgraphs/id/, so republishes including " +
+      "Risk Intelligence V5 are followed automatically), and 30-day query volumes. " +
       "Use when asked: 'Which chains have liquidation risk data?', " +
       "'What risk subgraphs are available?'.",
     inputSchema: {},

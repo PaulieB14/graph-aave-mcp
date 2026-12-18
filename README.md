@@ -37,7 +37,7 @@ Covers lending markets, user positions, health factors, **cross-chain liquidatio
 | Source | Version | What it provides | Auth |
 |--------|---------|------------------|------|
 | **The Graph subgraphs** | V2/V3 | 11 subgraphs across 7 chains — reserves, positions, events, governance | `GRAPH_API_KEY` (free) |
-| **Liquidation Risk subgraphs** | V3 | 5 chains — real-time health factors, risk scores, risk alerts, protocol risk stats | `GRAPH_API_KEY` (free) |
+| **Liquidation Risk subgraphs** | Risk Intelligence | 5 chains, queried by permanent subgraph ID — health factors, risk scores, risk alerts, protocol risk stats | `GRAPH_API_KEY` (free) |
 | **Aave V4 API** | V4 | Hubs, spokes, reserves, exchange rates, user positions, activities, swap quotes, rewards | None needed |
 | **V4 Omnigraph subgraph** | V4 | Hub↔Spoke flow events, per-user risk-premium history, liquidation post-mortems, treasury/fee/deficit accounting, spoke config governance trail | `GRAPH_API_KEY` (free) |
 
@@ -154,11 +154,13 @@ Avalanche V3 and V2 are queried by subgraph ID (`https://gateway.thegraph.com/ap
 
 ---
 
-## Liquidation Risk Tools (NEW)
+## Liquidation Risk Tools
 
-8 tools powered by dedicated risk subgraphs across 5 chains. Requires `GRAPH_API_KEY`.
+8 tools powered by Risk Intelligence subgraphs across 5 chains. Requires `GRAPH_API_KEY`.
 
 Real-time liquidation risk monitoring with health factors, risk scores (0–100), risk level classifications (safe/warning/danger/critical), and cross-chain risk summaries.
+
+Each chain is queried by permanent subgraph ID (`https://gateway.thegraph.com/api/subgraphs/id/…`, `GRAPH_API_KEY` in the Authorization header), so a republish stays current — including Risk Intelligence V5 once syncing completes. V5 keeps `positions`, `protocolStats_collection`, `riskAlerts`, `liquidationCalls`, and `healthFactorSnapshots` with the same field names and types.
 
 ### Risk Monitoring
 
@@ -181,17 +183,19 @@ Real-time liquidation risk monitoring with health factors, risk scores (0–100)
 
 | Tool | Description |
 |------|-------------|
-| `list_risk_chains` | Available liquidation risk chains with subgraph IDs and query volumes |
+| `list_risk_chains` | Available liquidation risk chains with permanent subgraph IDs and query volumes |
 
 ### Supported Chains (Liquidation Risk)
 
-| Chain | 30d Queries | Signal |
-|-------|-------------|--------|
-| Ethereum | 21.1K | 20.2K GRT |
-| Arbitrum | 19.3K | 35.7K GRT |
-| Base | 16.2K | 15.2K GRT |
-| Polygon | 13.2K | — |
-| Optimism | 13.0K | — |
+Queried at `https://gateway.thegraph.com/api/subgraphs/id/<id>`.
+
+| Chain | Subgraph ID | Label | 30d Queries | Signal |
+|-------|-------------|-------|-------------|--------|
+| Ethereum | `AQhBTEUat8EKFz7sntqTo3fMYusJ3BbQbi4uGiwT5oD3` | Aave V3 and Compound V3 Risk Intelligence — Ethereum | 21.1K | 20.2K GRT |
+| Arbitrum | `C4EGD574KuKV8GeAnaTkwjQ5fRtZYAMBMFSyimRXijqY` | Risk Intelligence — Arbitrum | 19.3K | 35.7K GRT |
+| Base | `Bf9yBDX9XrpNXLkfktdaSYBbfswdxcFkXzdMmBvL83SF` | Risk Intelligence — Base | 16.2K | 15.2K GRT |
+| Polygon | `FBVyahKnFFc1b6E7CpRHK59whHta3AkLCAgqfpReXAvK` | Risk Intelligence — Polygon | 13.2K | — |
+| Optimism | `9hdBacnHPDmiMCNjdFUcPFgGcPPnYWrofsKvqjoEvcKu` | Risk Intelligence — Optimism | 13.0K | — |
 
 ---
 
