@@ -11,6 +11,8 @@ import {
 import { getV3PositionRisk, V3_MARKETS } from "./v3PositionRisk.js";
 import { rpcClientFor } from "./rpcClient.js";
 import { parseAbi } from "viem";
+import { readLiveAccount, readV2Legs, V2_POOLS } from "./liveHealth.js";
+import { symbolsEqual } from "./inputCheck.js";
 
 const TOKEN_ABI = parseAbi([
   "function getAllReservesTokens() view returns ((string symbol, address tokenAddress)[])",
@@ -36,7 +38,7 @@ export interface SimulateHealthFactorInput {
 }
 
 function symbolMatch(symbol: string, target: string): boolean {
-  return symbol.trim().toUpperCase() === target.trim().toUpperCase();
+  return symbolsEqual(symbol, target);
 }
 
 async function simulateFromLiveV3(input: SimulateHealthFactorInput) {
@@ -44,7 +46,7 @@ async function simulateFromLiveV3(input: SimulateHealthFactorInput) {
     chain: input.chain,
     userAddress: input.userAddress,
   });
-  const target = input.assetSymbol.trim().toUpperCase();
+  const target = input.assetSymbol.trim();
   const symbols = await marketSymbols(input.chain);
   if (symbols.length > 0 && !symbols.some((symbol) => symbolMatch(symbol, target))) {
     throw new Error(`Unknown asset symbol "${input.assetSymbol}" on ${input.chain}.`);
@@ -121,7 +123,7 @@ async function simulateFromSubgraph(input: SimulateHealthFactorInput) {
   }
   const addr = requireAddress(input.userAddress, "userAddress");
   const symbol = requireSymbol(input.assetSymbol, "assetSymbol");
-  const query = `query Q($user: String!) {
+  const query = `query Q($user: String!, $symbol: String!) {
     userReserves(where: { user: $user }, first: 100) {
       reserve {
         symbol
@@ -135,9 +137,9 @@ async function simulateFromSubgraph(input: SimulateHealthFactorInput) {
       currentStableDebt
       currentTotalDebt
     }
-    reserves(where: { symbol: "${symbol.toUpperCase()}" }, first: 5) { symbol }
+    reserves(where: { symbol_contains_nocase: $symbol }, first: 25) { symbol }
   }`;
-  const data = (await queryConfiguredChain(cfg, query, { user: addr })) as {
+  const data = (await queryConfiguredChain(cfg, query, { user: addr, symbol })) as {
     userReserves: Array<{
       reserve: {
         symbol: string;
@@ -157,9 +159,11 @@ async function simulateFromSubgraph(input: SimulateHealthFactorInput) {
   if (!data.userReserves || data.userReserves.length === 0) {
     throw new Error("No AAVE positions found for this address on this chain.");
   }
-  if (!data.reserves || data.reserves.length === 0) {
+  const exact = (data.reserves ?? []).filter((row) => symbolsEqual(row.symbol, symbol));
+  if (exact.length === 0) {
     throw new Error(`Unknown asset symbol "${symbol}" on ${input.chain}.`);
   }
+  const canonical = exact[0].symbol;
 
   const legs: HfLeg[] = data.userReserves.map((ur) => ({
     symbol: ur.reserve.symbol,
@@ -171,19 +175,21 @@ async function simulateFromSubgraph(input: SimulateHealthFactorInput) {
     totalDebt: debtRaw(ur),
   }));
 
-  const { current, simulated, assetHeld } = simulatePriceChange(legs, symbol, input.priceChangePct);
+  const { current, simulated, assetHeld } = simulatePriceChange(legs, canonical, input.priceChangePct);
   return {
     chain: input.chain,
     userAddress: addr,
-    assetSimulated: symbol.toUpperCase(),
+    assetSimulated: canonical,
     priceChangePct: input.priceChangePct,
     currentHealthFactor: formatHf(current.healthFactor),
     simulatedHealthFactor: formatHf(simulated.healthFactor),
     liquidationRisk: assetHeld ? riskLabel(simulated.healthFactor) : "UNCHANGED",
     warning: assetHeld
       ? null
-      : `Asset ${symbol.toUpperCase()} is not in this wallet's supplied or borrowed positions. Health factor was left unchanged.`,
+      : `Asset ${canonical} is not in this wallet's supplied or borrowed positions. Health factor was left unchanged.`,
     source: "subgraph",
+    estimate: true,
+    estimateReason: "Subgraph prices and balances, not Pool.getUserAccountData.",
     note:
       current.healthFactor != null
         ? `Current collateral buffer: ${((current.healthFactor - 1) * 100).toFixed(2)}% above liquidation threshold`
@@ -209,9 +215,48 @@ export async function simulateHealthFactor(input: SimulateHealthFactorInput) {
       const fallback = await simulateFromSubgraph(input);
       return {
         ...fallback,
+        estimate: true,
+        estimateReason: `Live read failed: ${message}. Health factor is a subgraph estimate.`,
+        liveReadError: message,
+      };
+    }
+  }
+  if (V2_POOLS[input.chain]) {
+    try {
+      return await simulateFromLiveV2(input);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (/Unknown asset symbol|Invalid address|Invalid symbol/i.test(message)) throw err;
+      const fallback = await simulateFromSubgraph(input);
+      return {
+        ...fallback,
+        estimate: true,
+        estimateReason: `Live V2 read failed: ${message}. Health factor is a subgraph estimate.`,
         liveReadError: message,
       };
     }
   }
   return simulateFromSubgraph(input);
+}
+
+async function simulateFromLiveV2(input: SimulateHealthFactorInput) {
+  const live = await readLiveAccount(input.chain, input.userAddress);
+  const legs = await readV2Legs(input.chain, input.userAddress);
+  const target = input.assetSymbol.trim();
+  const held = legs.some((leg) => symbolsEqual(leg.symbol, target));
+  const simulated = simulatePriceChange(legs, target, input.priceChangePct);
+  return {
+    chain: input.chain,
+    userAddress: requireAddress(input.userAddress, "userAddress"),
+    assetSimulated: target,
+    priceChangePct: input.priceChangePct,
+    currentHealthFactor: live.healthFactorNumber == null ? live.healthFactor : live.healthFactorNumber.toFixed(4),
+    simulatedHealthFactor: formatHf(simulated.simulated.healthFactor),
+    liquidationRisk: held ? riskLabel(simulated.simulated.healthFactor) : "UNCHANGED",
+    warning: held ? null : `Asset ${target} is not in this wallet's supplied or borrowed positions. Health factor was left unchanged.`,
+    source: "aave-v2-oracle",
+    asOf: live.asOf,
+    note: null,
+    rateConversionNote: "Current health factor is V2 Pool.getUserAccountData. Simulation uses the V2 price oracle.",
+  };
 }

@@ -94,7 +94,6 @@ export async function getV4UserRiskTrajectory(
   };
   const u = data.user;
   const latest = bps(u?.latestRiskPremium ?? null);
-  const t = v4Target(network);
   return {
     user,
     latestRiskPremium: u?.latestRiskPremium ?? null,
@@ -110,8 +109,7 @@ export async function getV4UserRiskTrajectory(
       txHash: s.txHash,
     })),
     syncedBlock: data._meta?.block?.number ?? null,
-    network,
-    chainId: t.chainId,
+    ...source(network),
   };
 }
 

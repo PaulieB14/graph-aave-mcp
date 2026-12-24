@@ -2,7 +2,7 @@
 
 const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 const TX_RE = /^0x[0-9a-fA-F]{64}$/;
-const SYMBOL_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,31}$/;
+const SYMBOL_RE = /^[\p{L}\p{N}][\p{L}\p{N}._+\-₮]{0,47}$/u;
 
 export function requireAddress(input: string, label = "address"): string {
   const raw = typeof input === "string" ? input.trim() : "";
@@ -38,16 +38,25 @@ export function requireSymbol(input: string, label = "symbol"): string {
   return raw;
 }
 
-/** V2/V3 reserve id is underlying + pool, or a 20-byte market address on Fantom. */
+/**
+ * V2/V3 reserve ids from get_aave_reserves are underlying + pool, and both
+ * halves keep their 0x prefix: 0x<40 hex>0x<40 hex>. Also accept a bare
+ * 20-byte market address (Fantom) and the same ids without prefixes.
+ */
 export function requireReserveId(input: string): string {
   const raw = typeof input === "string" ? input.trim().toLowerCase() : "";
-  if (/^0x[0-9a-f]{40}$/.test(raw) || /^0x[0-9a-f]{80}$/.test(raw) || /^[0-9a-f]{80}$/.test(raw)) {
-    return raw.startsWith("0x") ? raw : `0x${raw}`;
-  }
+  if (/^0x[0-9a-f]{40}0x[0-9a-f]{40}$/.test(raw)) return raw;
+  if (/^0x[0-9a-f]{40}$/.test(raw) || /^0x[0-9a-f]{80}$/.test(raw)) return raw;
+  if (/^[0-9a-f]{40}$/.test(raw) || /^[0-9a-f]{80}$/.test(raw)) return `0x${raw}`;
+  if (/^[0-9a-f]{40}0x[0-9a-f]{40}$/.test(raw)) return `0x${raw}`;
   throw new Error(
     `Invalid reserveId: "${input}". Expected the reserve id from get_aave_reserves ` +
-      `(underlying asset + pool address) or a market address.`
+      `(underlying asset + pool address, both with 0x) or a market address.`
   );
+}
+
+export function symbolsEqual(a: string, b: string): boolean {
+  return a.trim().toLowerCase() === b.trim().toLowerCase();
 }
 
 export function looksLikeAddress(input: string): boolean {

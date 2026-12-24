@@ -90,6 +90,31 @@ test("invalid addresses, hashes, and reserve ids are rejected", () => {
   assert.throws(() => input.requireTxHash("0xdead"), /Invalid txHash/);
   assert.throws(() => input.requireReserveId("bogus"), /Invalid reserveId/);
   assert.equal(input.requireAddress("0x1a7cf3d72c57e54787c81e5bf5fed2bd82e9c5b1"), "0x1a7cf3d72c57e54787c81e5bf5fed2bd82e9c5b1");
+  const dual = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb480x2f39d218133afab8f2b819b1066c7e434ad94e9e";
+  assert.equal(input.requireReserveId(dual), dual);
+  assert.equal(input.requireSymbol("wstETH"), "wstETH");
+  assert.equal(input.requireSymbol("USD₮0"), "USD₮0");
+  assert.throws(() => input.requireSymbol("USDC\" } evil"), /Invalid symbol/);
+});
+
+test("spoke hub lists match the live reserve hubs", async () => {
+  const registry = await import("../../build/v4Registry.js");
+  assert.deepEqual(registry.resolveSpoke("ethereum", "Main").hubs, ["Core"]);
+  assert.deepEqual(registry.resolveSpoke("ethereum", "Ethena Correlated").hubs, ["Plus"]);
+  assert.deepEqual(registry.resolveSpoke("ethereum", "PAXG Gold").hubs, ["Global Dollar"]);
+  assert.deepEqual(registry.resolveSpoke("ethereum", "RLUSD Yield").hubs, ["Sentora"]);
+  assert.deepEqual(registry.resolveSpoke("ethereum", "USDG Pendle").hubs, ["Global Dollar", "Core"]);
+});
+
+test("V3 reserve detail query does not request sToken", () => {
+  const src = readFileSync(new URL("../../src/index.ts", import.meta.url), "utf8");
+  assert.match(src, /V3 reserves can have a null sToken/);
+  assert.match(src, /const sTokenField = v3Only \? ""/);
+});
+
+test("omnigraph tools do not stamp the Ethereum deployment on every network", () => {
+  const src = readFileSync(new URL("../../src/index.ts", import.meta.url), "utf8");
+  assert.doesNotMatch(src, /deployment: V4_OMNIGRAPH_DEPLOYMENT_ID/);
 });
 
 test("Fantom stays listed and is marked unavailable", () => {

@@ -32,7 +32,7 @@ export const V4_HUBS: V4HubInfo[] = [
 ];
 
 export const V4_SPOKES: V4SpokeInfo[] = [
-  spoke("ethereum", "Main", "0x94e7a5dcbe816e498b89ab752661904e2f56c485", ["Core", "Plus", "Prime"]),
+  spoke("ethereum", "Main", "0x94e7a5dcbe816e498b89ab752661904e2f56c485", ["Core"]),
   spoke("ethereum", "Lido", "0xe1900480ac69f0b296841cd01cc37546d92f35cd", ["Core"]),
   spoke("ethereum", "Etherfi", "0xbf10bdfe177de0336afd7fccf80a904e15386219", ["Core"], ["EtherFi", "EtherFi"]),
   spoke("ethereum", "Kelp", "0x3131fe68c4722e726fe6b2819ed68e514395b9a4", ["Core"]),
@@ -40,14 +40,14 @@ export const V4_SPOKES: V4SpokeInfo[] = [
   spoke("ethereum", "Gold", "0x65407b940966954b23dfa3caa5c0702bb42984dc", ["Core"]),
   spoke("ethereum", "Forex", "0xd8b93635b8c6d0ff98cbe90b5988e3f2d1cd9da1", ["Core"]),
   spoke("ethereum", "Bluechip", "0x973a023a77420ba610f06b3858ad991df6d85a08", ["Prime", "Core"], ["Bluechip Core", "Bluechip Prime"]),
-  spoke("ethereum", "Ethena Ecosystem", "0xba1b3d55d249692b669a164024a838309b7508af", ["Core"]),
-  spoke("ethereum", "Ethena Correlated", "0x58131e79531cab1d52301228d1f7b842f26b9649", ["Core"]),
-  spoke("ethereum", "USDG Pendle", "0x956d8e0a89cfa3744428c4641b5a53b56167a7f9", ["Global Dollar"]),
-  spoke("ethereum", "Maple SyrupUSDG", "0x774b9655413c34809c1f1b16b654465a89ebe989", ["Global Dollar"]),
-  spoke("ethereum", "PAXG Gold", "0xad75ce6354f87f3135ce10621d385d8d1e2562c2", ["Core"]),
-  spoke("ethereum", "Gold Correlated", "0x115af1c2db26cd8eca3f29055e4e424af4edf616", ["Core"]),
-  spoke("ethereum", "RLUSD Yield", "0x9ebf0c19bf7dfe859820cc09e846114b53814e52", ["Core"]),
-  spoke("ethereum", "OUSD Yield", "0xbb97b61ad6747d337e5805f2d159d275bb1f0828", ["Core"]),
+  spoke("ethereum", "Ethena Ecosystem", "0xba1b3d55d249692b669a164024a838309b7508af", ["Plus", "Core"]),
+  spoke("ethereum", "Ethena Correlated", "0x58131e79531cab1d52301228d1f7b842f26b9649", ["Plus"]),
+  spoke("ethereum", "USDG Pendle", "0x956d8e0a89cfa3744428c4641b5a53b56167a7f9", ["Global Dollar", "Core"]),
+  spoke("ethereum", "Maple SyrupUSDG", "0x774b9655413c34809c1f1b16b654465a89ebe989", ["Global Dollar", "Core"]),
+  spoke("ethereum", "PAXG Gold", "0xad75ce6354f87f3135ce10621d385d8d1e2562c2", ["Global Dollar"]),
+  spoke("ethereum", "Gold Correlated", "0x115af1c2db26cd8eca3f29055e4e424af4edf616", ["Global Dollar"]),
+  spoke("ethereum", "RLUSD Yield", "0x9ebf0c19bf7dfe859820cc09e846114b53814e52", ["Sentora"]),
+  spoke("ethereum", "OUSD Yield", "0xbb97b61ad6747d337e5805f2d159d275bb1f0828", ["Sentora"]),
   spoke(
     "ethereum",
     "Bluechip",

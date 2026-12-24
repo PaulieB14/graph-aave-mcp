@@ -63,6 +63,8 @@ import {
 import { getV4HubFlows, FlowType } from "./v4HubFlows.js";
 import { simulateHealthFactor } from "./simulateHealthFactor.js";
 import { requireAddress, requireReserveId, requireSymbol, optionalAddress } from "./inputCheck.js";
+import { canonicalSymbol, resolveReserveSymbol } from "./reserveLookup.js";
+import { applyLiveDashboard, readLiveAccount } from "./liveHealth.js";
 import { oraclePrice, debtRaw, computeHealthFactor, formatHf } from "./healthFactor.js";
 import { assertSupportedV4ChainId, V4_DEFAULT_CHAIN_IDS } from "./aaveV4Api.js";
 import {
@@ -70,7 +72,6 @@ import {
   getV4LiquidationPostmortem,
   getV4TreasuryFlows,
   getV4SpokeConfigHistory,
-  V4_OMNIGRAPH_DEPLOYMENT_ID,
 } from "./v4Omnigraph.js";
 import {
   getRecentLiquidations, getHubAssets, getConfigChanges, getHubDailyFlows,
@@ -593,9 +594,10 @@ server.registerTool(
 
       // Fantom uses Messari standardized schema (markets, not reserves)
       if (cfg.isMessari) {
-        const query = `{
+        const resolved = await resolveReserveSymbol(chain, symbolNorm);
+        const query = `query($id: String!) {
           _meta { block { number timestamp } }
-          markets(where: { name_contains: "${symbolNorm.toUpperCase()}" }, first: 5) {
+          markets(where: { id: $id }, first: 5) {
             id
             name
             isActive
@@ -611,20 +613,23 @@ server.registerTool(
             rates { side type rate }
           }
         }`;
-        const data = await queryConfiguredChain(cfg, query) as { markets?: unknown[] };
+        const data = await queryConfiguredChain(cfg, query, { id: resolved.id }) as { markets?: unknown[] };
         if (!data.markets?.length) {
           throw new Error(`Unknown reserve symbol "${symbolNorm}" on ${chain}.`);
         }
         return textResult(annotateReserves(attachSubgraphMeta(data)));
       }
 
+      const resolved = await resolveReserveSymbol(chain, symbolNorm);
       const v3Only = cfg.hasIsPaused !== false;
       const isPausedField = v3Only ? "\n          isPaused" : "";
       const updatedField = v3Only ? "\n          lastUpdateTimestamp" : "";
       const lifetimeFields = v3Only ? "\n          lifetimeSuppliersInterestEarned\n          lifetimeFlashLoanPremium" : "";
-      const query = `{
+      // V3 reserves can have a null sToken. Requesting it fails the whole query.
+      const sTokenField = v3Only ? "" : "\n          sToken { id }";
+      const query = `query($id: String!) {
         _meta { block { number timestamp } }
-        reserves(where: { symbol: "${symbolNorm.toUpperCase()}" }) {
+        reserves(where: { id: $id }) {
           id
           symbol
           name
@@ -651,7 +656,7 @@ server.registerTool(
           price { priceInEth }
           aToken { id }
           vToken { id }
-          sToken { id }${lifetimeFields}
+          ${sTokenField}${lifetimeFields}
           lifetimeBorrows
           lifetimeRepayments
           lifetimeWithdrawals
@@ -659,7 +664,7 @@ server.registerTool(
           lifetimeFlashLoans
         }
       }`;
-      const data = await queryConfiguredChain(cfg, query) as { reserves?: unknown[]; markets?: unknown[] };
+      const data = await queryConfiguredChain(cfg, query, { id: resolved.id }) as { reserves?: unknown[]; markets?: unknown[] };
       const rows = data.reserves ?? data.markets ?? [];
       if (!rows.length) {
         throw new Error(`Unknown reserve symbol "${symbolNorm}" on ${chain}.`);
@@ -746,7 +751,18 @@ server.registerTool(
         }
       }`;
       const data = await queryConfiguredChain(cfg, query);
-      return textResult(computePositionDashboard(data, cfg.version));
+      const payload = computePositionDashboard(data, cfg.version) as Record<string, unknown>;
+      try {
+        const live = await readLiveAccount(chain, addr);
+        return textResult(applyLiveDashboard(payload, live));
+      } catch (liveError) {
+        const dash = { ...((payload._dashboard as Record<string, unknown>) ?? {}) };
+        dash.healthFactorSource = "subgraph-estimate";
+        dash.estimate = true;
+        dash.estimateReason = liveError instanceof Error ? liveError.message : String(liveError);
+        dash.note = "On-chain health factor read failed. The dashboard health factor, collateral, and debt are a subgraph estimate, not Pool.getUserAccountData.";
+        return textResult({ ...payload, _dashboard: dash });
+      }
     } catch (error) {
       return errorResult(error);
     }
@@ -830,13 +846,13 @@ server.registerTool(
     try {
       const cfg = CHAINS[chain];
       const user = optionalAddress(userAddress, "userAddress");
-      const symbol = reserveSymbol ? requireSymbol(reserveSymbol, "reserveSymbol") : undefined;
+      const symbol = await canonicalSymbol(chain, reserveSymbol ? requireSymbol(reserveSymbol, "reserveSymbol") : undefined);
 
       // Fantom uses Messari schema (account/asset instead of user/reserve)
       if (cfg.isMessari) {
         const messariFilters: string[] = [];
         if (user) messariFilters.push(`account: "${user}"`);
-        if (symbol) messariFilters.push(`asset_: { symbol: "${symbol.toUpperCase()}" }`);
+        if (symbol) messariFilters.push(`asset_: { symbol: "${symbol}" }`);
         const messariWhere = messariFilters.length > 0 ? `, where: { ${messariFilters.join(", ")} }` : "";
         const query = `{
           borrows(first: ${first}, orderBy: timestamp, orderDirection: desc${messariWhere}) {
@@ -855,14 +871,9 @@ server.registerTool(
       const filters: string[] = [];
       if (user) filters.push(`user: "${user}"`);
       if (symbol)
-        filters.push(`reserve_: { symbol: "${symbol.toUpperCase()}" }`);
+        filters.push(`reserve_: { symbol: "${symbol}" }`);
       const where =
         filters.length > 0 ? `, where: { ${filters.join(", ")} }` : "";
-
-      if (symbol) {
-        const known = await queryConfiguredChain(cfg, `{ reserves(where: { symbol: "${symbol.toUpperCase()}" }, first: 1) { id } }`) as { reserves?: unknown[] };
-        if (!known.reserves?.length) throw new Error(`Unknown reserve symbol "${symbol}" on ${chain}.`);
-      }
 
       const query = `{
         borrows(first: ${first}, orderBy: timestamp, orderDirection: desc${where}) {
@@ -920,11 +931,11 @@ server.registerTool(
     try {
       const cfg = CHAINS[chain];
       const user = optionalAddress(userAddress, "userAddress");
-      const symbol = reserveSymbol ? requireSymbol(reserveSymbol, "reserveSymbol") : undefined;
+      const symbol = await canonicalSymbol(chain, reserveSymbol ? requireSymbol(reserveSymbol, "reserveSymbol") : undefined);
       const filters: string[] = [];
       if (user) filters.push(`user: "${user}"`);
       if (symbol)
-        filters.push(`reserve_: { symbol: "${symbol.toUpperCase()}" }`);
+        filters.push(`reserve_: { symbol: "${symbol}" }`);
       const where =
         filters.length > 0 ? `, where: { ${filters.join(", ")} }` : "";
 
@@ -932,7 +943,7 @@ server.registerTool(
       if (cfg.isMessari) {
         const messariFilters: string[] = [];
         if (user) messariFilters.push(`account: "${user}"`);
-        if (symbol) messariFilters.push(`asset_: { symbol: "${symbol.toUpperCase()}" }`);
+        if (symbol) messariFilters.push(`asset_: { symbol: "${symbol}" }`);
         const messariWhere = messariFilters.length > 0 ? `, where: { ${messariFilters.join(", ")} }` : "";
         const query = `{
           deposits(first: ${first}, orderBy: timestamp, orderDirection: desc${messariWhere}) {
@@ -946,11 +957,6 @@ server.registerTool(
         }`;
         const data = await queryConfiguredChain(cfg, query);
         return textResult(data);
-      }
-
-      if (symbol && !cfg.isMessari) {
-        const known = await queryConfiguredChain(cfg, `{ reserves(where: { symbol: "${symbol.toUpperCase()}" }, first: 1) { id } }`) as { reserves?: unknown[] };
-        if (!known.reserves?.length) throw new Error(`Unknown reserve symbol "${symbol}" on ${chain}.`);
       }
 
       // V2 uses "deposit" entity, V3 uses "supply"
@@ -1096,13 +1102,13 @@ server.registerTool(
     try {
       const cfg = CHAINS[chain];
       const user = optionalAddress(userAddress, "userAddress");
-      const symbol = reserveSymbol ? requireSymbol(reserveSymbol, "reserveSymbol") : undefined;
+      const symbol = await canonicalSymbol(chain, reserveSymbol ? requireSymbol(reserveSymbol, "reserveSymbol") : undefined);
 
       // Fantom uses Messari schema (account/asset instead of user/reserve)
       if (cfg.isMessari) {
         const messariFilters: string[] = [];
         if (user) messariFilters.push(`account: "${user}"`);
-        if (symbol) messariFilters.push(`asset_: { symbol: "${symbol.toUpperCase()}" }`);
+        if (symbol) messariFilters.push(`asset_: { symbol: "${symbol}" }`);
         const messariWhere = messariFilters.length > 0 ? `, where: { ${messariFilters.join(", ")} }` : "";
         const query = `{
           repays(first: ${first}, orderBy: timestamp, orderDirection: desc${messariWhere}) {
@@ -1121,13 +1127,9 @@ server.registerTool(
       const filters: string[] = [];
       if (user) filters.push(`user: "${user}"`);
       if (symbol)
-        filters.push(`reserve_: { symbol: "${symbol.toUpperCase()}" }`);
+        filters.push(`reserve_: { symbol: "${symbol}" }`);
       const where =
         filters.length > 0 ? `, where: { ${filters.join(", ")} }` : "";
-      if (symbol) {
-        const known = await queryConfiguredChain(cfg, `{ reserves(where: { symbol: "${symbol.toUpperCase()}" }, first: 1) { id } }`) as { reserves?: unknown[] };
-        if (!known.reserves?.length) throw new Error(`Unknown reserve symbol "${symbol}" on ${chain}.`);
-      }
 
       const useATokensField = cfg.hasIsPaused !== false ? "\n          useATokens" : "";
       const query = `{
@@ -2866,7 +2868,6 @@ server.registerTool(
       const result = await getV4UserRiskTrajectory({ userAddress, limit, network });
       return textResult({
         source: "aave-v4-omnigraph",
-        deployment: V4_OMNIGRAPH_DEPLOYMENT_ID,
         ...result,
         notes: [
           "riskPremium is in basis points (BPS): 10000 = 100%. riskPremiumPct is riskPremium / 100. It is not a ray value.",
@@ -2902,7 +2903,6 @@ server.registerTool(
       const result = await getV4LiquidationPostmortem({ txHash, userAddress, limit, network });
       return textResult({
         source: "aave-v4-omnigraph",
-        deployment: V4_OMNIGRAPH_DEPLOYMENT_ID,
         ...result,
         notes: [
           "Reserve IDs are composed of spokeAddress + reserveId-bytes (the trailing 1-2 bytes encode the reserve slot).",
@@ -2938,7 +2938,6 @@ server.registerTool(
       const result = await getV4TreasuryFlows({ hubName, sinceMinutes, limit, network });
       return textResult({
         source: "aave-v4-omnigraph",
-        deployment: V4_OMNIGRAPH_DEPLOYMENT_ID,
         ...result,
         notes: [
           "Empty result is normal for new V4 deployments — these events haven't fired yet.",
@@ -2973,7 +2972,6 @@ server.registerTool(
       const result = await getV4SpokeConfigHistory({ spokeAddress, limit, network });
       return textResult({
         source: "aave-v4-omnigraph",
-        deployment: V4_OMNIGRAPH_DEPLOYMENT_ID,
         ...result,
         notes: [
           "Health factor values are 1e18-scaled (e.g. 1307500000000000000 = 1.3075).",
