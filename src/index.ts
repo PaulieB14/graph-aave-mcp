@@ -60,13 +60,18 @@ import {
   deleteFinding,
   getSessionState,
 } from "./sessionState.js";
-import { getV4HubFlows, FlowType, HubName } from "./v4HubFlows.js";
+import { getV4HubFlows, FlowType } from "./v4HubFlows.js";
+import { simulateHealthFactor } from "./simulateHealthFactor.js";
+import { requireAddress, requireReserveId, requireSymbol, optionalAddress } from "./inputCheck.js";
+import { reserveIdsForSymbol, resolveReserveSymbols } from "./reserveLookup.js";
+import { applyLiveDashboard, readLiveAccount } from "./liveHealth.js";
+import { oraclePrice, debtRaw, computeHealthFactor, formatHf } from "./healthFactor.js";
+import { assertSupportedV4ChainId, V4_DEFAULT_CHAIN_IDS } from "./aaveV4Api.js";
 import {
   getV4UserRiskTrajectory,
   getV4LiquidationPostmortem,
   getV4TreasuryFlows,
   getV4SpokeConfigHistory,
-  V4_OMNIGRAPH_DEPLOYMENT_ID,
 } from "./v4Omnigraph.js";
 import {
   getRecentLiquidations, getHubAssets, getConfigChanges, getHubDailyFlows,
@@ -277,7 +282,7 @@ interface UserReserveRaw {
   usageAsCollateralEnabledOnUser: boolean;
 }
 
-function computePositionDashboard(data: unknown): unknown {
+function computePositionDashboard(data: unknown, version: string = "v3"): unknown {
   if (!data || typeof data !== "object") return data;
   const d = data as Record<string, unknown>;
   const userReserves = d["userReserves"] as UserReserveRaw[] | undefined;
@@ -292,12 +297,10 @@ function computePositionDashboard(data: unknown): unknown {
     const r = ur.reserve;
     const dec = r.decimals;
     // V3 subgraphs store priceInEth as USD × 1e8; V2 as ETH × 1e18.
-    // Since userReserves queries only run on V3 chains (V2 unsupported),
-    // we safely use USD × 1e8 interpretation.
-    const priceUSD = Number(r.price.priceInEth) / 1e8;
+    const priceUSD = oraclePrice(r.price.priceInEth, version);
     const liqThreshold = Number(r.reserveLiquidationThreshold) / 10000;
     const supplyBal = Number(ur.currentATokenBalance) / Math.pow(10, dec);
-    const debtBal = Number(ur.currentTotalDebt) / Math.pow(10, dec);
+    const debtBal = Number(debtRaw(ur)) / Math.pow(10, dec);
     const hasSupply = supplyBal > 1e-12;
     const hasDebt = debtBal > 1e-12;
     if (!hasSupply && !hasDebt) continue;
@@ -314,16 +317,19 @@ function computePositionDashboard(data: unknown): unknown {
 
     // Withdrawal liquidity check
     const util = Number(r.utilizationRate);
-    if (hasSupply && util > 0.95) {
+    // Subgraph utilization above 100% is an accounting artifact, not a cash limit.
+    // Only warn when the pool cannot cover this wallet's full balance.
+    if (hasSupply && Number.isFinite(util) && util > 0.95 && util <= 1) {
       const derived = availableRawUnits(r as unknown as Record<string, unknown>);
       const availRaw = derived?.units ?? r.availableLiquidity;
       const avail = Number(availRaw) / Math.pow(10, dec);
-      const withdrawable = Math.min(supplyBal, avail);
-      warnings.push(
-        `⚠️ ${r.symbol} pool is ${(util * 100).toFixed(0)}% utilized — ` +
-        `only ~${humanAmount(String(Math.round(withdrawable * Math.pow(10, dec))), dec, r.symbol)} ` +
-        `available to withdraw (your balance: ${humanAmount(ur.currentATokenBalance, dec, r.symbol)})`
-      );
+      if (Number.isFinite(avail) && avail < supplyBal) {
+        warnings.push(
+          `⚠️ ${r.symbol} pool is ${(util * 100).toFixed(0)}% utilized — ` +
+          `only ~${humanAmount(String(Math.round(avail * Math.pow(10, dec))), dec, r.symbol)} ` +
+          `available to withdraw (your balance: ${humanAmount(ur.currentATokenBalance, dec, r.symbol)})`
+        );
+      }
     }
 
     const pos: Record<string, unknown> = { asset: r.symbol };
@@ -345,7 +351,18 @@ function computePositionDashboard(data: unknown): unknown {
     positions.push(pos);
   }
 
-  const hf = debtUSD > 0 ? collateralUSD / debtUSD : null;
+  const book = computeHealthFactor(
+    userReserves.map((ur) => ({
+      symbol: ur.reserve.symbol,
+      decimals: ur.reserve.decimals,
+      price: oraclePrice(ur.reserve.price.priceInEth, version),
+      liquidationThreshold: Number(ur.reserve.reserveLiquidationThreshold) / 10000,
+      aTokenBalance: ur.currentATokenBalance,
+      usageAsCollateral: ur.usageAsCollateralEnabledOnUser,
+      totalDebt: debtRaw(ur),
+    }))
+  );
+  const hf = book.healthFactor;
 
   if (hf !== null) {
     if (hf < 1.0) {
@@ -359,16 +376,21 @@ function computePositionDashboard(data: unknown): unknown {
 
   const fmtUSD = (v: number) => v >= 1e6 ? "$" + (v/1e6).toFixed(2) + "M"
     : v >= 1e3 ? "$" + (v/1e3).toFixed(2) + "K" : "$" + v.toFixed(2);
+  const v2 = version === "v2";
+  const fmtBase = (v: number) => v2 ? `${v.toFixed(4)} ETH` : fmtUSD(v);
 
   d["_dashboard"] = {
-    healthFactor: hf !== null ? hf.toFixed(4) : "∞ (no debt)",
+    healthFactor: formatHf(hf),
     healthStatus: hf === null ? "No debt — no liquidation risk" :
       hf >= 2.0 ? "Safe" : hf >= 1.5 ? "Moderate" : hf >= 1.0 ? "High Risk" : "LIQUIDATABLE",
-    collateralWeightedUSD: fmtUSD(collateralUSD),
-    debtUSD: fmtUSD(debtUSD),
+    ...(v2
+      ? { collateralWeightedETH: fmtBase(collateralUSD), debtETH: fmtBase(debtUSD) }
+      : { collateralWeightedUSD: fmtUSD(collateralUSD), debtUSD: fmtUSD(debtUSD) }),
     activePositions: positions,
     warnings: warnings.length > 0 ? warnings : ["No warnings — position looks healthy."],
-    note: "USD values from on-chain price oracle (USD × 1e8). Health factor uses on-chain liquidation thresholds.",
+    note: v2
+      ? "V2 subgraph prices are ETH-denominated. These dashboard totals are an estimate until the live pool read succeeds."
+      : "USD values from the subgraph oracle snapshot (USD × 1e8). Health factor uses subgraph liquidation thresholds.",
   };
 
   return d;
@@ -401,6 +423,8 @@ server.registerTool(
         isGovernance: cfg.isGovernance ?? false,
         description: cfg.description,
         keyEntities: cfg.keyEntities,
+        available: !cfg.unavailableReason,
+        ...(cfg.unavailableReason ? { unavailableReason: cfg.unavailableReason } : {}),
       }))
       .sort((a, b) => b.queries30d - a.queries30d);
     return textResult(list);
@@ -574,12 +598,14 @@ server.registerTool(
   async ({ chain, symbol }) => {
     try {
       const cfg = CHAINS[chain];
+      const symbolNorm = requireSymbol(symbol);
 
       // Fantom uses Messari standardized schema (markets, not reserves)
       if (cfg.isMessari) {
-        const query = `{
+        const resolved = await resolveReserveSymbols(chain, symbolNorm);
+        const query = `query($ids: [String!]) {
           _meta { block { number timestamp } }
-          markets(where: { name_contains: "${symbol.toUpperCase()}" }, first: 5) {
+          markets(where: { id_in: $ids }, first: 20) {
             id
             name
             isActive
@@ -595,17 +621,23 @@ server.registerTool(
             rates { side type rate }
           }
         }`;
-        const data = await queryConfiguredChain(cfg, query);
+        const data = await queryConfiguredChain(cfg, query, { ids: resolved.map((row) => row.id) }) as { markets?: unknown[] };
+        if (!data.markets?.length) {
+          throw new Error(`Unknown reserve symbol "${symbolNorm}" on ${chain}.`);
+        }
         return textResult(annotateReserves(attachSubgraphMeta(data)));
       }
 
+      const resolved = await resolveReserveSymbols(chain, symbolNorm);
       const v3Only = cfg.hasIsPaused !== false;
       const isPausedField = v3Only ? "\n          isPaused" : "";
       const updatedField = v3Only ? "\n          lastUpdateTimestamp" : "";
       const lifetimeFields = v3Only ? "\n          lifetimeSuppliersInterestEarned\n          lifetimeFlashLoanPremium" : "";
-      const query = `{
+      // V3 reserves can have a null sToken. Requesting it fails the whole query.
+      const sTokenField = v3Only ? "" : "\n          sToken { id }";
+      const query = `query($ids: [String!]) {
         _meta { block { number timestamp } }
-        reserves(where: { symbol: "${symbol.toUpperCase()}" }) {
+        reserves(where: { id_in: $ids }) {
           id
           symbol
           name
@@ -632,7 +664,7 @@ server.registerTool(
           price { priceInEth }
           aToken { id }
           vToken { id }
-          sToken { id }${lifetimeFields}
+          ${sTokenField}${lifetimeFields}
           lifetimeBorrows
           lifetimeRepayments
           lifetimeWithdrawals
@@ -640,7 +672,11 @@ server.registerTool(
           lifetimeFlashLoans
         }
       }`;
-      const data = await queryConfiguredChain(cfg, query);
+      const data = await queryConfiguredChain(cfg, query, { ids: resolved.map((row) => row.id) }) as { reserves?: unknown[]; markets?: unknown[] };
+      const rows = data.reserves ?? data.markets ?? [];
+      if (!rows.length) {
+        throw new Error(`Unknown reserve symbol "${symbolNorm}" on ${chain}.`);
+      }
       return textResult(
         annotateReserves(attachSubgraphMeta(data), {
           tvlFromAvailablePlusDebt: cfg.tvlFromAvailablePlusDebt,
@@ -682,7 +718,7 @@ server.registerTool(
       if (cfg.isMessari) {
         return textResult({ error: "Fantom uses a Messari subgraph schema that does not index userReserves. Use query_aave_subgraph with the 'positions' entity to query user positions on Fantom." });
       }
-      const addr = userAddress.toLowerCase();
+      const addr = requireAddress(userAddress, "userAddress");
       const eModeField = cfg.hasIsPaused !== false
         ? "\n          eModeCategoryId { id label ltv liquidationThreshold }" : "";
       const query = `{
@@ -723,7 +759,18 @@ server.registerTool(
         }
       }`;
       const data = await queryConfiguredChain(cfg, query);
-      return textResult(computePositionDashboard(data));
+      const payload = computePositionDashboard(data, cfg.version) as Record<string, unknown>;
+      try {
+        const live = await readLiveAccount(chain, addr);
+        return textResult(applyLiveDashboard(payload, live));
+      } catch (liveError) {
+        const dash = { ...((payload._dashboard as Record<string, unknown>) ?? {}) };
+        dash.healthFactorSource = "subgraph-estimate";
+        dash.estimate = true;
+        dash.estimateReason = liveError instanceof Error ? liveError.message : String(liveError);
+        dash.note = "On-chain health factor read failed. The dashboard health factor, collateral, and debt are a subgraph estimate, not Pool.getUserAccountData.";
+        return textResult({ ...payload, _dashboard: dash });
+      }
     } catch (error) {
       return errorResult(error);
     }
@@ -743,7 +790,10 @@ server.registerTool(
       "'Simulate a 30% drop in my collateral asset'. " +
       "Fetches the user's full position, computes current health factor, " +
       "then recalculates it after applying the specified price change to the target asset. " +
-      "Health Factor < 1.0 means the position is liquidatable.",
+      "Health Factor < 1.0 means the position is liquidatable. " +
+      "On V3 the current health factor is Pool.getUserAccountData when RPC is reachable. " +
+      "An asset the wallet does not hold leaves the health factor unchanged and returns a warning. " +
+      "An unknown symbol is an error.",
     inputSchema: {
       chain: z.enum(LENDING_CHAIN_NAMES).describe("Chain identifier"),
       userAddress: z.string().describe("Wallet address of the user (0x...)"),
@@ -762,109 +812,7 @@ server.registerTool(
   },
   async ({ chain, userAddress, assetSymbol, priceChangePct }) => {
     try {
-      const cfg = CHAINS[chain];
-      if (cfg.isMessari) {
-        return textResult({ error: "Fantom uses a Messari subgraph schema that does not index userReserves. Health factor simulation is not available for Fantom." });
-      }
-      const addr = userAddress.toLowerCase();
-      const query = `{
-        userReserves(where: { user: "${addr}" }, first: 100) {
-          reserve {
-            symbol
-            decimals
-            baseLTVasCollateral
-            reserveLiquidationThreshold
-            price { priceInEth }
-          }
-          currentATokenBalance
-          usageAsCollateralEnabledOnUser
-          currentVariableDebt
-          currentStableDebt
-        }
-      }`;
-      const data = (await queryConfiguredChain(cfg, query)) as {
-        userReserves: Array<{
-          reserve: {
-            symbol: string;
-            decimals: number;
-            baseLTVasCollateral: string;
-            reserveLiquidationThreshold: string;
-            price: { priceInEth: string };
-          };
-          currentATokenBalance: string;
-          usageAsCollateralEnabledOnUser: boolean;
-          currentVariableDebt: string;
-          currentStableDebt: string;
-        }>;
-      };
-
-      if (!data.userReserves || data.userReserves.length === 0) {
-        return textResult({ error: "No AAVE positions found for this address on this chain." });
-      }
-
-      const target = assetSymbol.toUpperCase();
-      const multiplier = 1 + priceChangePct / 100;
-
-      let collateralETH = 0;
-      let collateralETHAfter = 0;
-      let debtETH = 0;
-      let debtETHAfter = 0;
-
-      for (const ur of data.userReserves) {
-        const { reserve } = ur;
-        const decimals = reserve.decimals;
-        const priceEth = Number(reserve.price.priceInEth) / 1e18;
-        const liqThreshold = Number(reserve.reserveLiquidationThreshold) / 10000;
-        const isTarget = reserve.symbol.toUpperCase() === target;
-
-        // Supplied (collateral)
-        const aBalance = Number(ur.currentATokenBalance) / Math.pow(10, decimals);
-        if (ur.usageAsCollateralEnabledOnUser && aBalance > 0) {
-          const col = aBalance * priceEth * liqThreshold;
-          collateralETH += col;
-          collateralETHAfter += isTarget ? col * multiplier : col;
-        }
-
-        // Borrowed (debt)
-        const debt =
-          (Number(ur.currentVariableDebt) + Number(ur.currentStableDebt)) /
-          Math.pow(10, decimals);
-        if (debt > 0) {
-          const d = debt * priceEth;
-          debtETH += d;
-          debtETHAfter += isTarget ? d * multiplier : d;
-        }
-      }
-
-      const currentHF = debtETH > 0 ? collateralETH / debtETH : Infinity;
-      const simulatedHF = debtETHAfter > 0 ? collateralETHAfter / debtETHAfter : Infinity;
-      const liquidationPoint =
-        collateralETH > 0 && debtETH > 0
-          ? ((collateralETH / debtETH - 1) * 100).toFixed(2)
-          : null;
-
-      return textResult({
-        chain,
-        userAddress: addr,
-        assetSimulated: target,
-        priceChangePct,
-        currentHealthFactor: currentHF === Infinity ? "∞ (no debt)" : currentHF.toFixed(4),
-        simulatedHealthFactor:
-          simulatedHF === Infinity ? "∞ (no debt)" : simulatedHF.toFixed(4),
-        liquidationRisk:
-          simulatedHF < 1.0
-            ? "LIQUIDATABLE after this price change"
-            : simulatedHF < 1.2
-            ? "HIGH RISK — close to liquidation threshold"
-            : "Safe",
-        note:
-          liquidationPoint !== null
-            ? `Current collateral buffer: ${liquidationPoint}% above liquidation threshold`
-            : null,
-        rateConversionNote:
-          "Health Factor < 1.0 means position is liquidatable. " +
-          "Computed using on-chain liquidation thresholds from the subgraph.",
-      });
+      return textResult(await simulateHealthFactor({ chain, userAddress, assetSymbol, priceChangePct }));
     } catch (error) {
       return errorResult(error);
     }
@@ -905,12 +853,14 @@ server.registerTool(
   async ({ chain, first, userAddress, reserveSymbol }) => {
     try {
       const cfg = CHAINS[chain];
+      const user = optionalAddress(userAddress, "userAddress");
+      const reserveIds = await reserveIdsForSymbol(chain, reserveSymbol ? requireSymbol(reserveSymbol, "reserveSymbol") : undefined);
 
       // Fantom uses Messari schema (account/asset instead of user/reserve)
       if (cfg.isMessari) {
         const messariFilters: string[] = [];
-        if (userAddress) messariFilters.push(`account: "${userAddress.toLowerCase()}"`);
-        if (reserveSymbol) messariFilters.push(`asset_: { symbol: "${reserveSymbol.toUpperCase()}" }`);
+        if (user) messariFilters.push(`account: "${user}"`);
+        if (reserveSymbol) messariFilters.push(`asset_: { symbol_in: [${(await resolveReserveSymbols(chain, reserveSymbol)).map((row) => `"${row.symbol}"`).join(", ")}] }`);
         const messariWhere = messariFilters.length > 0 ? `, where: { ${messariFilters.join(", ")} }` : "";
         const query = `{
           borrows(first: ${first}, orderBy: timestamp, orderDirection: desc${messariWhere}) {
@@ -927,9 +877,9 @@ server.registerTool(
       }
 
       const filters: string[] = [];
-      if (userAddress) filters.push(`user: "${userAddress.toLowerCase()}"`);
-      if (reserveSymbol)
-        filters.push(`reserve_: { symbol: "${reserveSymbol.toUpperCase()}" }`);
+      if (user) filters.push(`user: "${user}"`);
+      if (reserveIds)
+        filters.push(`reserve_in: [${reserveIds.map((id) => `"${id}"`).join(", ")}]`);
       const where =
         filters.length > 0 ? `, where: { ${filters.join(", ")} }` : "";
 
@@ -988,18 +938,20 @@ server.registerTool(
   async ({ chain, first, userAddress, reserveSymbol }) => {
     try {
       const cfg = CHAINS[chain];
+      const user = optionalAddress(userAddress, "userAddress");
+      const reserveIds = await reserveIdsForSymbol(chain, reserveSymbol ? requireSymbol(reserveSymbol, "reserveSymbol") : undefined);
       const filters: string[] = [];
-      if (userAddress) filters.push(`user: "${userAddress.toLowerCase()}"`);
-      if (reserveSymbol)
-        filters.push(`reserve_: { symbol: "${reserveSymbol.toUpperCase()}" }`);
+      if (user) filters.push(`user: "${user}"`);
+      if (reserveIds)
+        filters.push(`reserve_in: [${reserveIds.map((id) => `"${id}"`).join(", ")}]`);
       const where =
         filters.length > 0 ? `, where: { ${filters.join(", ")} }` : "";
 
       // Fantom uses Messari schema (deposits entity with different fields)
       if (cfg.isMessari) {
         const messariFilters: string[] = [];
-        if (userAddress) messariFilters.push(`account: "${userAddress.toLowerCase()}"`);
-        if (reserveSymbol) messariFilters.push(`asset_: { symbol: "${reserveSymbol.toUpperCase()}" }`);
+        if (user) messariFilters.push(`account: "${user}"`);
+        if (reserveSymbol) messariFilters.push(`asset_: { symbol_in: [${(await resolveReserveSymbols(chain, reserveSymbol)).map((row) => `"${row.symbol}"`).join(", ")}] }`);
         const messariWhere = messariFilters.length > 0 ? `, where: { ${messariFilters.join(", ")} }` : "";
         const query = `{
           deposits(first: ${first}, orderBy: timestamp, orderDirection: desc${messariWhere}) {
@@ -1071,12 +1023,14 @@ server.registerTool(
   async ({ chain, first, userAddress, liquidator }) => {
     try {
       const cfg = CHAINS[chain];
+      const user = optionalAddress(userAddress, "userAddress");
+      const liq = optionalAddress(liquidator, "liquidator");
 
       // Fantom uses Messari schema (liquidates entity)
       if (cfg.isMessari) {
         const messariFilters: string[] = [];
-        if (userAddress) messariFilters.push(`liquidatee_: { id: "${userAddress.toLowerCase()}" }`);
-        if (liquidator) messariFilters.push(`liquidator_: { id: "${liquidator.toLowerCase()}" }`);
+        if (user) messariFilters.push(`liquidatee_: { id: "${user}" }`);
+        if (liq) messariFilters.push(`liquidator_: { id: "${liq}" }`);
         const messariWhere = messariFilters.length > 0 ? `, where: { ${messariFilters.join(", ")} }` : "";
         const query = `{
           liquidates(first: ${first}, orderBy: timestamp, orderDirection: desc${messariWhere}) {
@@ -1095,9 +1049,9 @@ server.registerTool(
       }
 
       const filters: string[] = [];
-      if (userAddress) filters.push(`user: "${userAddress.toLowerCase()}"`);
-      if (liquidator)
-        filters.push(`liquidator: "${liquidator.toLowerCase()}"`);
+      if (user) filters.push(`user: "${user}"`);
+      if (liq)
+        filters.push(`liquidator: "${liq}"`);
       const where =
         filters.length > 0 ? `, where: { ${filters.join(", ")} }` : "";
 
@@ -1155,12 +1109,14 @@ server.registerTool(
   async ({ chain, first, userAddress, reserveSymbol }) => {
     try {
       const cfg = CHAINS[chain];
+      const user = optionalAddress(userAddress, "userAddress");
+      const reserveIds = await reserveIdsForSymbol(chain, reserveSymbol ? requireSymbol(reserveSymbol, "reserveSymbol") : undefined);
 
       // Fantom uses Messari schema (account/asset instead of user/reserve)
       if (cfg.isMessari) {
         const messariFilters: string[] = [];
-        if (userAddress) messariFilters.push(`account: "${userAddress.toLowerCase()}"`);
-        if (reserveSymbol) messariFilters.push(`asset_: { symbol: "${reserveSymbol.toUpperCase()}" }`);
+        if (user) messariFilters.push(`account: "${user}"`);
+        if (reserveSymbol) messariFilters.push(`asset_: { symbol_in: [${(await resolveReserveSymbols(chain, reserveSymbol)).map((row) => `"${row.symbol}"`).join(", ")}] }`);
         const messariWhere = messariFilters.length > 0 ? `, where: { ${messariFilters.join(", ")} }` : "";
         const query = `{
           repays(first: ${first}, orderBy: timestamp, orderDirection: desc${messariWhere}) {
@@ -1177,9 +1133,9 @@ server.registerTool(
       }
 
       const filters: string[] = [];
-      if (userAddress) filters.push(`user: "${userAddress.toLowerCase()}"`);
-      if (reserveSymbol)
-        filters.push(`reserve_: { symbol: "${reserveSymbol.toUpperCase()}" }`);
+      if (user) filters.push(`user: "${user}"`);
+      if (reserveIds)
+        filters.push(`reserve_in: [${reserveIds.map((id) => `"${id}"`).join(", ")}]`);
       const where =
         filters.length > 0 ? `, where: { ${filters.join(", ")} }` : "";
 
@@ -1300,6 +1256,7 @@ server.registerTool(
   async ({ chain, reserveId, first }) => {
     try {
       const cfg = CHAINS[chain];
+      const id = requireReserveId(reserveId);
 
       // Fantom uses Messari schema — use marketDailySnapshots instead
       // reserveId for Fantom = market contract address (id field from get_aave_reserves)
@@ -1309,7 +1266,7 @@ server.registerTool(
             first: ${first},
             orderBy: timestamp,
             orderDirection: desc,
-            where: { market_: { id: "${reserveId.toLowerCase()}" } }
+            where: { market_: { id: "${id}" } }
           ) {
             timestamp
             totalValueLockedUSD
@@ -1318,9 +1275,15 @@ server.registerTool(
             rates { side type rate }
           }
         }`;
-        const data = await queryConfiguredChain(cfg, query);
+        const data = await queryConfiguredChain(cfg, query) as { marketDailySnapshots?: unknown[] };
+        if (!data.marketDailySnapshots?.length) {
+          throw new Error(`Unknown reserveId "${reserveId}" on ${chain}.`);
+        }
         return textResult(data);
       }
+
+      const reserve = await queryConfiguredChain(cfg, `{ reserve(id: "${id}") { id } }`) as { reserve?: { id: string } | null };
+      if (!reserve.reserve) throw new Error(`Unknown reserveId "${reserveId}" on ${chain}.`);
 
       const stableDebtField = cfg.tvlFromAvailablePlusDebt ? "\n          totalPrincipalStableDebt" : "";
       const query = `{
@@ -1328,7 +1291,7 @@ server.registerTool(
           first: ${first},
           orderBy: timestamp,
           orderDirection: desc,
-          where: { reserve: "${reserveId.toLowerCase()}" }
+          where: { reserve: "${id}" }
         ) {
           timestamp
           liquidityRate
@@ -1776,7 +1739,7 @@ server.registerTool(
   },
   async ({ chain, userAddress }) => {
     try {
-      const data = await getUserRiskPositions(chain, userAddress);
+      const data = await getUserRiskPositions(chain, requireAddress(userAddress, "userAddress"));
       return textResult(data);
     } catch (error) {
       return errorResult(error);
@@ -1835,7 +1798,7 @@ server.registerTool(
   },
   async ({ chain, first, userAddress }) => {
     try {
-      const data = await getRiskAlerts(chain, first, userAddress);
+      const data = await getRiskAlerts(chain, first, optionalAddress(userAddress, "userAddress"));
       return textResult(data);
     } catch (error) {
       return errorResult(error);
@@ -1865,7 +1828,7 @@ server.registerTool(
   },
   async ({ chain, first, userAddress }) => {
     try {
-      const data = await getRiskLiquidations(chain, first, userAddress);
+      const data = await getRiskLiquidations(chain, first, optionalAddress(userAddress, "userAddress"));
       return textResult(data);
     } catch (error) {
       return errorResult(error);
@@ -1896,7 +1859,7 @@ server.registerTool(
   },
   async ({ chain, userAddress, first }) => {
     try {
-      const data = await getHealthFactorHistory(chain, userAddress, first);
+      const data = await getHealthFactorHistory(chain, requireAddress(userAddress, "userAddress"), first);
       return textResult(data);
     } catch (error) {
       return errorResult(error);
@@ -2408,23 +2371,31 @@ server.registerPrompt(
 // ===========================================================================
 
 const v4ChainDescribe =
-  "Optional chain filter (1=Ethereum, 8453=Base). Omit to query Ethereum + Base (includes the Coinbase Stocks hub).";
+  "Optional chain filter (1=Ethereum, 8453=Base, 43114=Avalanche). Omit to query Ethereum + Base + Avalanche. Unsupported ids such as 999 are rejected.";
+
+function v4Read(data: unknown, chainId?: number) {
+  return {
+    source: "aave-v4-api",
+    chainsCovered: chainId != null ? [chainId] : [...V4_DEFAULT_CHAIN_IDS],
+    data,
+  };
+}
 
 // Tool 16: get_v4_hubs
 server.registerTool("get_v4_hubs", {
-  description: "Get Aave V4 liquidity hubs (Core, Plus, Prime, and Base Coinbase Stocks) with TVL, utilization, and supply/borrow caps. Defaults to Ethereum + Base. No API key needed.",
+  description: "Get Aave V4 liquidity hubs (Ethereum Core, Plus, Prime, Global Dollar, Sentora; Base Coinbase Stocks; Avalanche Core) with TVL, utilization, and supply/borrow caps. Defaults to Ethereum + Base + Avalanche. No API key needed.",
   inputSchema: { chainId: z.number().optional().describe(v4ChainDescribe) },
-}, async ({ chainId }) => { try { return textResult({ source: "aave-v4-api", data: await getV4Hubs(chainId) }); } catch (e) { return errorResult(e); } });
+}, async ({ chainId }) => { try { await assertSupportedV4ChainId(chainId); return textResult(v4Read(await getV4Hubs(chainId), chainId)); } catch (e) { return errorResult(e); } });
 
 // Tool 17: get_v4_spokes
 server.registerTool("get_v4_spokes", {
-  description: "Get Aave V4 spokes (Main, Bluechip, Kelp, Lido, Ethena, EtherFi, and Base equities). Spokes are chain-specific deployment points enabling cross-chain lending. Defaults to Ethereum + Base. No API key needed.",
+  description: "Get Aave V4 spokes. Ethereum has two spokes both named Bluechip; use the address to tell them apart (0x973a023A77420ba610f06b3858aD991Df6d85A08 on Core/Prime, 0xA37e7cdC557f3C7f745FB3F337b6439979662c46 on Sentora). Defaults to Ethereum + Base + Avalanche. No API key needed.",
   inputSchema: { chainId: z.number().optional().describe(v4ChainDescribe) },
-}, async ({ chainId }) => { try { return textResult({ source: "aave-v4-api", data: await getV4Spokes(chainId) }); } catch (e) { return errorResult(e); } });
+}, async ({ chainId }) => { try { await assertSupportedV4ChainId(chainId); return textResult(v4Read(await getV4Spokes(chainId), chainId)); } catch (e) { return errorResult(e); } });
 
 // Tool 18: get_v4_reserves
 server.registerTool("get_v4_reserves", {
-  description: "Get Aave V4 reserves with supply/borrow APYs, risk params (collateral factor, caps), and status. Defaults to Ethereum + Base, so Coinbase stock reserves are included unless chainId is set. Use get_aave_reserves for V2/V3. No API key needed. " +
+  description: "Get Aave V4 reserves with supply/borrow APYs, risk params (collateral factor, caps), and status. Defaults to Ethereum + Base + Avalanche, so Coinbase stock and Avalanche reserves are included unless chainId is set. Use get_aave_reserves for V2/V3. No API key needed. " +
     "SIZE: unfiltered this returns every reserve (~31k tokens). Pass `symbols` for a named asset, or `compact: true` for rates only.",
   inputSchema: {
     chainId: z.number().optional().describe(v4ChainDescribe),
@@ -2432,7 +2403,14 @@ server.registerTool("get_v4_reserves", {
     limit: z.number().int().min(1).max(200).optional().describe("Max reserves to return. Default all."),
     compact: z.boolean().default(false).describe("Return only symbol, address, spoke and APYs. Cuts the payload ~10x."),
   },
-}, async ({ chainId, symbols, limit, compact }) => { try { return textResult({ source: "aave-v4-api", data: shapeV4Reserves(await getV4Reserves(chainId), { symbols, limit, compact }) }); } catch (e) { return errorResult(e); } });
+}, async ({ chainId, symbols, limit, compact }) => { try {
+    await assertSupportedV4ChainId(chainId);
+    const shaped = shapeV4Reserves(await getV4Reserves(chainId), { symbols, limit, compact }) as { reserves?: unknown[] };
+    if (symbols && symbols.length > 0 && (!shaped.reserves || shaped.reserves.length === 0)) {
+      throw new Error(`Unknown V4 reserve symbol(s): ${symbols.join(", ")}.`);
+    }
+    return textResult(v4Read(shaped, chainId));
+  } catch (e) { return errorResult(e); } });
 
 // Tool 19: get_v4_chains
 server.registerTool("get_v4_chains", {
@@ -2495,49 +2473,49 @@ server.registerTool("get_v4_protocol_history", {
 
 // Tool 24: get_v4_user_positions
 server.registerTool("get_v4_user_positions", {
-  description: "Get a user's Aave V4 positions across spokes — health factor, collateral, debt, borrowing power, net APY. Defaults to Ethereum + Base. No API key needed.",
+  description: "Get a user's Aave V4 positions across spokes — health factor, collateral, debt, borrowing power, net APY. Defaults to Ethereum + Base + Avalanche. chainsCovered lists the chains that were read. No API key needed.",
   inputSchema: {
     userAddress: z.string().describe("EVM wallet address (0x...)"),
     chainId: z.number().optional().describe(v4ChainDescribe),
   },
-}, async ({ userAddress, chainId }) => { try { return textResult({ source: "aave-v4-api", data: await getV4UserPositions(userAddress, chainId) }); } catch (e) { return errorResult(e); } });
+}, async ({ userAddress, chainId }) => { try { requireAddress(userAddress, "userAddress"); await assertSupportedV4ChainId(chainId); return textResult(v4Read(await getV4UserPositions(userAddress, chainId), chainId)); } catch (e) { return errorResult(e); } });
 
 // Tool 25: get_v4_user_summary
 server.registerTool("get_v4_user_summary", {
   description: "Get aggregated Aave V4 portfolio summary for a user: total positions, net balance, collateral, debt, net APY, lowest health factor. No API key needed.",
   inputSchema: { userAddress: z.string().describe("EVM wallet address (0x...)") },
-}, async ({ userAddress }) => { try { return textResult({ source: "aave-v4-api", data: await getV4UserSummary(userAddress) }); } catch (e) { return errorResult(e); } });
+}, async ({ userAddress }) => { try { requireAddress(userAddress, "userAddress"); return textResult({ source: "aave-v4-api", chainsCovered: "all", data: await getV4UserSummary(userAddress) }); } catch (e) { return errorResult(e); } });
 
 // Tool 26: get_v4_user_supplies
 server.registerTool("get_v4_user_supplies", {
-  description: "Get a user's Aave V4 supply positions with principal, interest, and collateral status. No API key needed.",
+  description: "Get a user's Aave V4 supply positions with principal, interest, and collateral status. Defaults to Ethereum + Base + Avalanche. No API key needed.",
   inputSchema: {
     userAddress: z.string().describe("EVM wallet address (0x...)"),
     chainId: z.number().optional().describe(v4ChainDescribe),
   },
-}, async ({ userAddress, chainId }) => { try { return textResult({ source: "aave-v4-api", data: await getV4UserSupplies(userAddress, chainId) }); } catch (e) { return errorResult(e); } });
+}, async ({ userAddress, chainId }) => { try { requireAddress(userAddress, "userAddress"); await assertSupportedV4ChainId(chainId); return textResult(v4Read(await getV4UserSupplies(userAddress, chainId), chainId)); } catch (e) { return errorResult(e); } });
 
 // Tool 27: get_v4_user_borrows
 server.registerTool("get_v4_user_borrows", {
-  description: "Get a user's Aave V4 borrow positions with principal, debt, interest. No API key needed.",
+  description: "Get a user's Aave V4 borrow positions with principal, debt, interest. Defaults to Ethereum + Base + Avalanche. No API key needed.",
   inputSchema: {
     userAddress: z.string().describe("EVM wallet address (0x...)"),
     chainId: z.number().optional().describe(v4ChainDescribe),
   },
-}, async ({ userAddress, chainId }) => { try { return textResult({ source: "aave-v4-api", data: await getV4UserBorrows(userAddress, chainId) }); } catch (e) { return errorResult(e); } });
+}, async ({ userAddress, chainId }) => { try { requireAddress(userAddress, "userAddress"); await assertSupportedV4ChainId(chainId); return textResult(v4Read(await getV4UserBorrows(userAddress, chainId), chainId)); } catch (e) { return errorResult(e); } });
 
 // Tool 28: get_v4_user_balances
 server.registerTool("get_v4_user_balances", {
-  description: "Get a user's token balances in Aave V4 with highest supply APY and lowest borrow APY per token. Defaults to Ethereum + Base. No API key needed.",
+  description: "Get a user's token balances in Aave V4 with highest supply APY and lowest borrow APY per token. Defaults to Ethereum + Base + Avalanche. No API key needed.",
   inputSchema: {
     userAddress: z.string().describe("EVM wallet address (0x...)"),
     chainId: z.number().optional().describe(v4ChainDescribe),
   },
-}, async ({ userAddress, chainId }) => { try { return textResult({ source: "aave-v4-api", data: await getV4UserBalances(userAddress, chainId) }); } catch (e) { return errorResult(e); } });
+}, async ({ userAddress, chainId }) => { try { requireAddress(userAddress, "userAddress"); await assertSupportedV4ChainId(chainId); return textResult(v4Read(await getV4UserBalances(userAddress, chainId), chainId)); } catch (e) { return errorResult(e); } });
 
 // Tool 29: get_v4_user_activities
 server.registerTool("get_v4_user_activities", {
-  description: "Get a user's Aave V4 transaction history. Defaults to every ActivityType, including BORROW_SWAP, supply/withdraw swaps, repay-with-supply, leverage, liquidations, and collateral toggles. Pass `types` to narrow. Defaults to Ethereum + Base. No API key needed.",
+  description: "Get a user's Aave V4 transaction history. Defaults to every ActivityType, including BORROW_SWAP, supply/withdraw swaps, repay-with-supply, leverage, liquidations, and collateral toggles. Pass `types` to narrow. Defaults to Ethereum + Base + Avalanche. No API key needed.",
   inputSchema: {
     userAddress: z.string().describe("EVM wallet address (0x...)"),
     chainId: z.number().optional().describe(v4ChainDescribe),
@@ -2548,7 +2526,9 @@ server.registerTool("get_v4_user_activities", {
   },
 }, async ({ userAddress, chainId, types, pageSize }) => {
   try {
-    return textResult({ source: "aave-v4-api", data: await getV4UserActivities(userAddress, chainId, types, pageSize ?? "TEN") });
+    requireAddress(userAddress, "userAddress");
+    await assertSupportedV4ChainId(chainId);
+    return textResult(v4Read(await getV4UserActivities(userAddress, chainId, types, pageSize ?? "TEN"), chainId));
   } catch (e) { return errorResult(e); }
 });
 
@@ -2585,10 +2565,10 @@ const loanSwapChainDescribe =
 server.registerTool("get_v4_loan_swaps", {
   description:
     "Recent Aave V4 loan swaps (borrow swaps), launched 2026-11-12 on Ethereum, Base, and Avalanche via CoW Swap. " +
-    "Reads ActivityType.BORROW_SWAP from the Aave V4 API and cross-checks Ethereum/Base against same-transaction " +
+    "Reads ActivityType.BORROW_SWAP from the Aave V4 API and cross-checks Ethereum, Base, and Avalanche against same-transaction " +
     "REPAY+BORROW rows in the V4 subgraphs (CoW flash-loan router 0x9da8b48441583a2b93e2ef8213aad0ec0b392c69 and " +
     "settlement 0x9008D19f58AAbD9eD0D60971565AA8510560ab41). Returns from-asset, to-asset, amounts, user, tx, time, and chain. " +
-    "Read-only. Subgraph cross-check needs GRAPH_API_KEY and is reported in crossCheck.errors when unavailable. Avalanche has no subgraph cross-check.",
+    "Read-only. Subgraph cross-check needs GRAPH_API_KEY and is reported in crossCheck.errors when unavailable.",
   inputSchema: {
     chainId: z.number().optional().describe(loanSwapChainDescribe),
     user: z.string().optional().describe("Optional user address filter (0x...)"),
@@ -2790,17 +2770,21 @@ server.registerTool(
       "draining the Hub', 'show me recent borrows on Main', or wants the routing " +
       "primitive that V4's official API hides. Backed by aave-v4-omnigraph subgraph.",
     inputSchema: {
-      hubName: z
-        .enum(["Core", "Plus", "Prime"])
+      network: z
+        .enum(["ethereum", "avalanche"])
         .optional()
-        .describe("Filter to one Hub: Core, Plus, or Prime."),
+        .describe("V4 subgraph network. Default ethereum. avalanche queries the Avalanche V4 subgraph."),
+      hubName: z
+        .string()
+        .optional()
+        .describe("Filter to one Hub by name or address. Ethereum: Core, Plus, Prime, Global Dollar, Sentora. Avalanche: Core."),
       spokeName: z
         .string()
         .optional()
         .describe(
-          "Filter to one spoke by human name (Main, Bluechip, Kelp, Lido, " +
-            "'Ethena Correlated', 'Ethena Ecosystem', Etherfi, Forex, Gold, Lombard). " +
-            "Case-insensitive."
+          "Filter to one spoke by human name or address. Case-insensitive. " +
+            "Ethereum has two spokes named Bluechip: pass the address, or 'Bluechip Sentora' for the Sentora spoke. " +
+            "An unknown or ambiguous name is an error and never returns unfiltered flows."
         ),
       flowTypes: z
         .array(
@@ -2835,10 +2819,11 @@ server.registerTool(
         ),
     },
   },
-  async ({ hubName, spokeName, flowTypes, limit, sinceMinutes }) => {
+  async ({ network, hubName, spokeName, flowTypes, limit, sinceMinutes }) => {
     try {
       const result = await getV4HubFlows({
-        hubName: hubName as HubName | undefined,
+        network,
+        hubName,
         spokeName,
         flowTypes: flowTypes as FlowType[] | undefined,
         limit,
@@ -2847,7 +2832,8 @@ server.registerTool(
       return textResult({
         ...result,
         notes: [
-          "Spoke name → address resolved via AaveKit. Asset symbol → address resolved via AaveKit reserves.",
+          "Spoke filters resolve by unique name, alias, or address. Two Ethereum spokes are named Bluechip; output includes address and displayName.",
+          "spoke.marketSpoke=false means the hub counterparty is a fee receiver or tokenization vault, not a user-market spoke.",
           "Amounts are raw on-chain values; *Human fields are decoded by token decimals.",
           "Cross-reference current spoke utilization/APY with get_v4_reserves.",
         ],
@@ -2882,17 +2868,17 @@ server.registerTool(
     inputSchema: {
       userAddress: z.string().describe("EVM address of the user (e.g. 0x42c056dd...)"),
       limit: z.number().int().positive().max(500).optional().describe("Snapshot count cap (default 50, max 500)"),
+      network: z.enum(["ethereum", "avalanche"]).optional().describe("Default ethereum. Pass avalanche for the Avalanche V4 subgraph."),
     },
   },
-  async ({ userAddress, limit }) => {
+  async ({ userAddress, limit, network }) => {
     try {
-      const result = await getV4UserRiskTrajectory({ userAddress, limit });
+      const result = await getV4UserRiskTrajectory({ userAddress, limit, network });
       return textResult({
         source: "aave-v4-omnigraph",
-        deployment: V4_OMNIGRAPH_DEPLOYMENT_ID,
         ...result,
         notes: [
-          "riskPremium values are raw ray (10^27) units; divide by 1e27 for the percentage.",
+          "riskPremium is in basis points (BPS): 10000 = 100%. riskPremiumPct is riskPremium / 100. It is not a ray value.",
           "Empty history likely means the user hasn't triggered a RefreshPremium event yet.",
         ],
       });
@@ -2917,14 +2903,14 @@ server.registerTool(
       txHash: z.string().optional().describe("Transaction hash that contained the LiquidationCall (recommended for single-event lookup)"),
       userAddress: z.string().optional().describe("User address — returns all liquidations of this user, latest first"),
       limit: z.number().int().positive().max(200).optional().describe("Max liquidations to return (default 25, max 200)"),
+      network: z.enum(["ethereum", "avalanche"]).optional().describe("Default ethereum. Pass avalanche for the Avalanche V4 subgraph."),
     },
   },
-  async ({ txHash, userAddress, limit }) => {
+  async ({ txHash, userAddress, limit, network }) => {
     try {
-      const result = await getV4LiquidationPostmortem({ txHash, userAddress, limit });
+      const result = await getV4LiquidationPostmortem({ txHash, userAddress, limit, network });
       return textResult({
         source: "aave-v4-omnigraph",
-        deployment: V4_OMNIGRAPH_DEPLOYMENT_ID,
         ...result,
         notes: [
           "Reserve IDs are composed of spokeAddress + reserveId-bytes (the trailing 1-2 bytes encode the reserve slot).",
@@ -2945,21 +2931,21 @@ server.registerTool(
   {
     description:
       "Aave V4 treasury / fee-share / deficit accounting. Returns a merged stream of FeeMint, Sweep, Reclaim, " +
-      "and DeficitEliminated events ordered by block desc. Optionally filter by hub (Core/Plus/Prime) and time " +
+      "and DeficitEliminated events ordered by block desc. Optionally filter by hub (Core, Plus, Prime, Global Dollar, Sentora) and time " +
       "window. Use for: treasury reporting, fee-receiver attribution, identifying deficit events, monitoring " +
       "reinvestment-controller activity. Data AaveKit's REST API doesn't expose.",
     inputSchema: {
-      hubName: z.enum(["Core", "Plus", "Prime"]).optional().describe("Filter to a single hub. Omit for all hubs."),
+      hubName: z.string().optional().describe("Filter to a single hub by name or address. Ethereum: Core, Plus, Prime, Global Dollar, Sentora."),
       sinceMinutes: z.number().int().positive().optional().describe("Look back N minutes from now (default: unbounded)"),
       limit: z.number().int().positive().max(200).optional().describe("Max merged rows to return (default 25, max 200)"),
+      network: z.enum(["ethereum", "avalanche"]).optional().describe("Default ethereum. Pass avalanche for the Avalanche V4 subgraph."),
     },
   },
-  async ({ hubName, sinceMinutes, limit }) => {
+  async ({ hubName, sinceMinutes, limit, network }) => {
     try {
-      const result = await getV4TreasuryFlows({ hubName, sinceMinutes, limit });
+      const result = await getV4TreasuryFlows({ hubName, sinceMinutes, limit, network });
       return textResult({
         source: "aave-v4-omnigraph",
-        deployment: V4_OMNIGRAPH_DEPLOYMENT_ID,
         ...result,
         notes: [
           "Empty result is normal for new V4 deployments — these events haven't fired yet.",
@@ -2984,16 +2970,16 @@ server.registerTool(
       "(one row per governance update). Use for: auditing parameter drift, modeling how config changes " +
       "affected liquidation behavior, governance-trail reporting. Data AaveKit's REST API doesn't expose.",
     inputSchema: {
-      spokeAddress: z.string().describe("Spoke contract address (e.g. 0x65407b940966954b23dfa3caa5c0702bb42984dc)"),
+      spokeAddress: z.string().describe("Spoke contract address, or a known spoke name such as Main or Bluechip Sentora."),
       limit: z.number().int().positive().max(500).optional().describe("Max history snapshots (default 50, max 500)"),
+      network: z.enum(["ethereum", "avalanche"]).optional().describe("Default ethereum. Pass avalanche for the Avalanche V4 subgraph."),
     },
   },
-  async ({ spokeAddress, limit }) => {
+  async ({ spokeAddress, limit, network }) => {
     try {
-      const result = await getV4SpokeConfigHistory({ spokeAddress, limit });
+      const result = await getV4SpokeConfigHistory({ spokeAddress, limit, network });
       return textResult({
         source: "aave-v4-omnigraph",
-        deployment: V4_OMNIGRAPH_DEPLOYMENT_ID,
         ...result,
         notes: [
           "Health factor values are 1e18-scaled (e.g. 1307500000000000000 = 1.3075).",
@@ -3014,8 +3000,8 @@ server.registerTool(
 // Tools — Aave V4 subgraph, network-aware (Base default; Coinbase stocks hub)
 // Base subgraph: 9x1tg7KX3RXspnK7R1mahAZsM5gTmFhLrmJSbkoBsDdq
 // ---------------------------------------------------------------------------
-const v4Net = z.enum(["base", "ethereum"]).optional()
-  .describe("V4 deployment: 'base' (default, Coinbase tokenized-stocks hub) or 'ethereum' (Core/Plus/Prime)");
+const v4Net = z.enum(["base", "ethereum", "avalanche"]).optional()
+  .describe("V4 deployment: 'base' (default, Coinbase tokenized-stocks hub), 'ethereum' (Core/Plus/Prime/Global Dollar/Sentora), or 'avalanche' (Core)");
 
 function v4Tool(name: string, description: string, inputSchema: Record<string, z.ZodTypeAny>,
   fn: (args: any) => Promise<unknown>) {
@@ -3042,14 +3028,14 @@ v4Tool("get_v4_recent_liquidations",
 v4Tool("get_v4_hub_assets",
   "Aave V4 hub assets with borrow rate (drawnRate as %), liquidity fee %, accrued protocol fees (human units), " +
   "fee receiver, IR strategy and reinvestment controller. Base by default.",
-  { hub: z.string().optional().describe("Hub address filter (omit for all hubs)") }, getHubAssets);
+  { hub: z.string().optional().describe("Hub address or known hub name (omit for all hubs)") }, getHubAssets);
 
 v4Tool("get_v4_config_changes",
   "Aave V4 config-change history: hub<->spoke caps/risk-premium threshold/active/halted snapshots, reserve " +
   "config snapshots (collateralRisk, paused, frozen, borrowable), spoke liquidation config snapshots " +
   "(targetHealthFactor 1e18, bonus factor bps) and the position-manager whitelist. Base by default.",
   {
-    spoke: z.string().optional().describe("Spoke address filter"),
+    spoke: z.string().optional().describe("Spoke address or known spoke name"),
     limit: z.number().int().positive().max(200).optional().describe("Max rows per section (default 25)"),
   }, getConfigChanges);
 
@@ -3064,7 +3050,7 @@ v4Tool("get_v4_hub_daily_flows",
   }, getHubDailyFlows);
 
 v4Tool("get_v4_user_activity",
-  "Aave V4 per-user view from the subgraph: latest risk premium (ray), risk-premium history, liquidations " +
+  "Aave V4 per-user view from the subgraph: latest risk premium (BPS), risk-premium history, liquidations " +
   "suffered, and spoke activity (supply/withdraw/borrow/repay/collateral toggles). Base by default.",
   {
     user: z.string().describe("User address"),

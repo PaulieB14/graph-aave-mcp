@@ -16,6 +16,8 @@ export interface ChainConfig {
   isGovernance?: boolean;
   hasIsPaused?: boolean; // false = V2-style schema, no isPaused field
   isMessari?: boolean;   // true = Messari standardized schema (markets, not reserves)
+  /** When set, list_aave_chains reports the deployment as currently unusable. */
+  unavailableReason?: string;
   /**
    * Avalanche V2: totalLiquidity and totalDeposits are negative on some reserves
    * (USDC.e, WAVAX, USDT.e, DAI.e). Reported TVL is availableLiquidity + total debt.
@@ -177,7 +179,10 @@ export const CHAINS: Record<string, ChainConfig> = {
     queries30d: 13_240,
     description:
       "AAVE V3 on Fantom — 13K queries/30d. Smaller Fantom deployment. " +
-      "Uses Messari standardized schema: markets (not reserves), flashloans (lowercase).",
+      "Uses Messari standardized schema: markets (not reserves), flashloans (lowercase). " +
+      "As of 2026-12-24 the gateway reports this deployment has no allocations.",
+    unavailableReason:
+      "Fantom subgraph is currently unavailable: subgraph not found: no allocations. The chain stays listed so the gap is visible.",
     keyEntities: [
       "market (name, inputToken, totalValueLockedUSD, totalBorrowBalanceUSD, rates, maximumLTV, liquidationThreshold)",
     ],
@@ -212,13 +217,24 @@ export const LENDING_CHAIN_NAMES = Object.keys(CHAINS).filter(
 ) as [string, ...string[]];
 
 /** Query a configured chain. Subgraph IDs follow republishes; deployment IDs stay pinned. */
-export function queryConfiguredChain(
+export async function queryConfiguredChain(
   cfg: ChainConfig,
   query: string,
   variables?: Record<string, unknown>
 ): Promise<unknown> {
-  if (cfg.idKind === "subgraph") {
-    return querySubgraphId(cfg.subgraphId, query, variables);
+  try {
+    if (cfg.idKind === "subgraph") {
+      return await querySubgraphId(cfg.subgraphId, query, variables);
+    }
+    return await queryChain(cfg.subgraphId, query, variables);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/no allocations|subgraph not found/i.test(msg)) {
+      throw new Error(
+        `${cfg.name} is currently unavailable: ${msg}. ` +
+          (cfg.unavailableReason ?? "The subgraph deployment has no active allocations.")
+      );
+    }
+    throw err;
   }
-  return queryChain(cfg.subgraphId, query, variables);
 }

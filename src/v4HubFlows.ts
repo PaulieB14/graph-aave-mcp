@@ -1,29 +1,14 @@
-import { queryV4Ethereum } from "./v4Config.js";
+import { queryV4Network } from "./v4Config.js";
 import { V4_DEFAULT_CHAIN_IDS } from "./aaveV4Api.js";
+import { describeSpoke, resolveHub, resolveSpoke, type V4SubgraphNetwork } from "./v4Registry.js";
 
-// Aave V4 Omnigraph subgraph client + AaveKit JOIN helper.
+// Aave V4 subgraph client + AaveKit JOIN helper.
 // Returns Hub<->Spoke routing events that AaveKit's GraphQL API doesn't expose,
 // enriched with human spoke names + asset symbols from AaveKit.
 
-// The Omnigraph subgraph moved to the decentralized network; the old Studio URL
-// is undeployed and answers HTTP 200 + {"message":"Not found"}, which is why
-// this tool silently returned `flows: []` for weeks. Query the same deployment
-// v4Omnigraph.ts uses, through the gateway. AAVE_V4_OMNIGRAPH_URL is still
-// honoured for a self-hosted or Studio deployment.
 const SUBGRAPH_URL = process.env.AAVE_V4_OMNIGRAPH_URL || "";
-// Same default and same override as aaveV4Api.ts. Hardcoding the alias here
-// meant AAVE_V4_API_URL redirected half the server and not the other half.
 const AAVEKIT_URL = process.env.AAVE_V4_API_URL || "https://api.v4.aave.com/graphql";
 
-/**
- * POST a GraphQL query and fail loudly on anything that is not a GraphQL reply.
- *
- * The Studio gateway answers a missing/undeployed subgraph with HTTP **200**
- * and `{"message":"Not found"}` — no `errors` key. Code that only checked
- * `json.errors` therefore fell through to `data?.field || []` and reported an
- * absent backend as "zero results", which reads as "nothing happened on chain"
- * rather than "this tool is not working". That is the failure this guards.
- */
 async function gqlPost<T>(url: string, query: string, label: string): Promise<T> {
   let res: Response;
   try {
@@ -51,7 +36,6 @@ async function gqlPost<T>(url: string, query: string, label: string): Promise<T>
     throw new Error(`${label} error: ${JSON.stringify(json.errors).slice(0, 300)}`);
   }
   if (json.data === undefined) {
-    // The {"message":"Not found"} case, plus any other 200-with-no-data body.
     const hint =
       url === SUBGRAPH_URL
         ? " No Aave V4 Omnigraph subgraph is deployed at this URL." +
@@ -65,10 +49,6 @@ async function gqlPost<T>(url: string, query: string, label: string): Promise<T>
   return json.data;
 }
 
-// In-process caches so the AaveKit lookups happen once per server run.
-// Omnigraph events are Ethereum hub flows. The name maps still include Base
-// (V4_DEFAULT_CHAIN_IDS) so a spoke or asset address is not silently treated
-// as Ethereum-only if it shows up on a flow.
 let spokeAddressToName: Map<string, string> | null = null;
 let assetAddressToSymbol: Map<string, string> | null = null;
 
@@ -119,10 +99,11 @@ export type FlowType =
   | "REPORT_DEFICIT"
   | "TRANSFER_SHARES";
 
-export type HubName = "Core" | "Plus" | "Prime";
+export type HubName = "Core" | "Plus" | "Prime" | "Global Dollar" | "Sentora";
 
 export interface HubFlowsArgs {
-  hubName?: HubName;
+  network?: V4SubgraphNetwork;
+  hubName?: string;
   spokeName?: string;
   flowTypes?: FlowType[];
   limit?: number;
@@ -131,9 +112,10 @@ export interface HubFlowsArgs {
 
 export interface EnrichedFlow {
   type: FlowType;
-  hub: HubName | string;
-  spoke: { address: string; name: string };
-  counterpartySpoke?: { address: string; name: string };
+  hub: string;
+  hubAddress: string | null;
+  spoke: { address: string; name: string; displayName: string; hubs: string[]; marketSpoke: boolean };
+  counterpartySpoke?: { address: string; name: string; displayName: string };
   asset: { address: string; symbol: string; decimals: number };
   amount: string | null;
   amountHuman: number | null;
@@ -148,9 +130,11 @@ export interface EnrichedFlow {
 
 interface RawFlow {
   type: FlowType;
-  hub: { name: string };
+  hub: { id: string; name: string };
   spoke: { id: string } | null;
+  spokeAddress: string | null;
   counterpartySpoke: { id: string } | null;
+  counterpartyAddress: string | null;
   hubAsset: { underlying: string; decimals: number };
   amount: string | null;
   drawnAmount: string | null;
@@ -164,7 +148,6 @@ interface RawFlow {
 function toHuman(raw: string | null, decimals: number): number | null {
   if (!raw) return null;
   const d = decimals > 0 ? decimals : 0;
-  // BigInt-safe divide for very large numbers
   try {
     const big = BigInt(raw);
     const divisor = 10n ** BigInt(d);
@@ -176,39 +159,37 @@ function toHuman(raw: string | null, decimals: number): number | null {
   }
 }
 
+function networkChainId(network: V4SubgraphNetwork): number {
+  if (network === "avalanche") return 43114;
+  if (network === "base") return 8453;
+  return 1;
+}
+
 export async function getV4HubFlows(args: HubFlowsArgs): Promise<{
+  network: V4SubgraphNetwork;
+  chainId: number;
   flows: EnrichedFlow[];
-  filterApplied: HubFlowsArgs;
+  filterApplied: HubFlowsArgs & { hubAddress?: string; spokeAddress?: string };
   syncedBlock: number | null;
 }> {
+  const network = args.network ?? "ethereum";
   const limit = Math.min(args.limit ?? 25, 200);
   const [spokeMap, assetMap] = await Promise.all([loadSpokeRegistry(), loadAssetRegistry()]);
 
-  // Build the GraphQL where filter
   const whereParts: string[] = [];
+  const filterApplied: HubFlowsArgs & { hubAddress?: string; spokeAddress?: string } = { ...args, network };
   if (args.flowTypes && args.flowTypes.length > 0) {
     whereParts.push(`type_in: [${args.flowTypes.join(", ")}]`);
   }
   if (args.hubName) {
-    // Map hub name to address (we know them)
-    const HUB_ADDR: Record<string, string> = {
-      Core: "0xcca852bc40e560adc3b1cc58ca5b55638ce826c9",
-      Plus: "0x06002e9c4412cb7814a791ea3666d905871e536a",
-      Prime: "0x943827dca022d0f354a8a8c332da1e5eb9f9f931",
-    };
-    const addr = HUB_ADDR[args.hubName];
-    if (addr) whereParts.push(`hub: "${addr}"`);
+    const hub = resolveHub(network, args.hubName);
+    whereParts.push(`hub: "${hub.address}"`);
+    filterApplied.hubAddress = hub.address;
   }
   if (args.spokeName) {
-    // Reverse lookup name → address
-    let spokeAddr: string | undefined;
-    for (const [addr, name] of spokeMap.entries()) {
-      if (name.toLowerCase() === args.spokeName.toLowerCase()) {
-        spokeAddr = addr;
-        break;
-      }
-    }
-    if (spokeAddr) whereParts.push(`spoke: "${spokeAddr}"`);
+    const spoke = resolveSpoke(network, args.spokeName);
+    whereParts.push(`spoke: "${spoke.address}"`);
+    filterApplied.spokeAddress = spoke.address;
   }
   if (args.sinceMinutes && args.sinceMinutes > 0) {
     const sinceTs = Math.floor(Date.now() / 1000) - args.sinceMinutes * 60;
@@ -222,9 +203,11 @@ export async function getV4HubFlows(args: HubFlowsArgs): Promise<{
     whereClause ? ", " + whereClause : ""
   }) {
       type
-      hub { name }
+      hub { id name }
       spoke { id }
+      spokeAddress
       counterpartySpoke { id }
+      counterpartyAddress
       hubAsset { underlying decimals }
       amount drawnAmount premiumAmount deficitAmountRay
       block timestamp txHash
@@ -235,24 +218,38 @@ export async function getV4HubFlows(args: HubFlowsArgs): Promise<{
     hubSpokeFlows?: RawFlow[];
     _meta?: { block?: { number: number } };
   };
-  // Gateway by default (needs GRAPH_API_KEY); a direct URL only if one is set.
-  const data = SUBGRAPH_URL
+  const data = SUBGRAPH_URL && network === "ethereum"
     ? await gqlPost<FlowsResult>(SUBGRAPH_URL, query, "Aave V4 Omnigraph")
-    : ((await queryV4Ethereum(query)) as FlowsResult);
+    : ((await queryV4Network(network, query)) as FlowsResult);
   const raw = data.hubSpokeFlows || [];
   const syncedBlock = data._meta?.block?.number ?? null;
 
   const flows: EnrichedFlow[] = raw.map((f) => {
-    const spokeAddr = (f.spoke?.id || "").toLowerCase();
-    const counterAddr = (f.counterpartySpoke?.id || "").toLowerCase();
+    const spokeAddr = (f.spoke?.id || f.spokeAddress || "").toLowerCase();
+    const counterAddr = (f.counterpartySpoke?.id || f.counterpartyAddress || "").toLowerCase();
     const assetAddr = f.hubAsset.underlying.toLowerCase();
     const decimals = f.hubAsset.decimals;
+    const described = describeSpoke(network, spokeAddr, spokeMap.get(spokeAddr));
+    const marketSpoke = Boolean(f.spoke?.id);
     return {
       type: f.type,
       hub: f.hub.name,
-      spoke: { address: spokeAddr, name: spokeMap.get(spokeAddr) || "unknown" },
+      hubAddress: f.hub.id ?? null,
+      spoke: {
+        address: spokeAddr,
+        name: marketSpoke ? described.name : "non-market",
+        displayName: marketSpoke
+          ? described.displayName
+          : `non-market ${spokeAddr || "unknown"}`,
+        hubs: described.hubs,
+        marketSpoke,
+      },
       counterpartySpoke: counterAddr
-        ? { address: counterAddr, name: spokeMap.get(counterAddr) || "unknown" }
+        ? {
+            address: counterAddr,
+            name: describeSpoke(network, counterAddr, spokeMap.get(counterAddr)).name,
+            displayName: describeSpoke(network, counterAddr, spokeMap.get(counterAddr)).displayName,
+          }
         : undefined,
       asset: { address: assetAddr, symbol: assetMap.get(assetAddr) || "?", decimals },
       amount: f.amount,
@@ -267,5 +264,5 @@ export async function getV4HubFlows(args: HubFlowsArgs): Promise<{
     };
   });
 
-  return { flows, filterApplied: args, syncedBlock };
+  return { network, chainId: networkChainId(network), flows, filterApplied, syncedBlock };
 }

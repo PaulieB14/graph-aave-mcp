@@ -288,6 +288,7 @@ async function fetchApiBorrowSwaps(opts: {
 function networkForChain(chainId: number): V4Network | null {
   if (chainId === 1) return "ethereum";
   if (chainId === 8453) return "base";
+  if (chainId === 43114) return "avalanche";
   return null;
 }
 
@@ -394,15 +395,12 @@ export async function loadLoanSwaps(opts: {
     txsByChain.set(row.chainId, list);
   }
   const subgraph = await fetchSubgraphPairs({
-    chainIds: chains.filter((id) => id === 1 || id === 8453),
+    chainIds: chains.filter((id) => id === 1 || id === 8453 || id === 43114),
     user: opts.user,
     txsByChain,
     scanRecent: apiSwaps.length === 0,
     sinceSec,
   });
-  if (chains.includes(43114)) {
-    subgraph.errors.push("chain 43114 (Avalanche) has no V4 subgraph cross-check; those swaps come from the API only");
-  }
   let swaps = mergeLoanSwaps(apiSwaps, subgraph.pairs);
   if (opts.windowHours != null) {
     const now = Date.now();

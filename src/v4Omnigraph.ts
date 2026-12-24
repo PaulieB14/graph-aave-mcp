@@ -1,26 +1,34 @@
-// Aave V4 Omnigraph subgraph — high-value data AaveKit's REST API doesn't expose:
-//   • Per-user risk-premium trajectory
-//   • Liquidation post-mortems with full premium-delta context
-//   • Treasury / fee-share / deficit flows
-//   • Spoke + reserve config governance history
-//
-// Decentralized network deployment: QmcKrCRSPrMABEfQjyPF6DqhbY7zzcEj6h5QxQmKLcHFSs
-// Queried through gateway via GRAPH_API_KEY (see graphClient.ts).
+// Aave V4 subgraph extras — high-value data AaveKit's API doesn't expose.
+// Default network remains Ethereum. Pass network: "avalanche" for the Avalanche deployment.
 
-import { queryV4Ethereum, V4_OMNIGRAPH_DEPLOYMENT_ID } from "./v4Config.js";
+import { queryV4Network, v4Target, V4_OMNIGRAPH_DEPLOYMENT_ID } from "./v4Config.js";
+import { requireAddress, requireTxHash } from "./inputCheck.js";
+import { resolveHub, type V4SubgraphNetwork } from "./v4Registry.js";
+import { resolveSpokeOrAddress as resolveSpokeLoose } from "./v4Resolve.js";
 export { V4_OMNIGRAPH_DEPLOYMENT_ID };
-
-
-// Hub addresses (same set v4HubFlows.ts uses; kept here so callers can filter
-// by hub name without touching the older file's exports).
-const HUB_ADDRESS: Record<string, string> = {
-  Core: "0xcca852bc40e560adc3b1cc58ca5b55638ce826c9",
-  Plus: "0x06002e9c4412cb7814a791ea3666d905871e536a",
-  Prime: "0x943827dca022d0f354a8a8c332da1e5eb9f9f931",
-};
 
 interface MetaBlock {
   _meta?: { block?: { number: number } };
+}
+
+function networkOf(network?: V4SubgraphNetwork): V4SubgraphNetwork {
+  return network ?? "ethereum";
+}
+
+function source(network: V4SubgraphNetwork) {
+  const t = v4Target(network);
+  return {
+    network,
+    chainId: t.chainId,
+    [t.kind === "subgraph" ? "subgraphId" : "deployment"]: t.id,
+  };
+}
+
+function bps(raw: string | null | undefined) {
+  if (raw == null) return { riskPremiumBps: null, riskPremiumPct: null };
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return { riskPremiumBps: null, riskPremiumPct: null };
+  return { riskPremiumBps: n, riskPremiumPct: n / 100 };
 }
 
 // ---------------------------------------------------------------------------
@@ -30,10 +38,13 @@ interface MetaBlock {
 export interface UserRiskTrajectoryArgs {
   userAddress: string;
   limit?: number;
+  network?: V4SubgraphNetwork;
 }
 
 export interface UserRiskSnapshot {
   riskPremium: string;
+  riskPremiumBps: number | null;
+  riskPremiumPct: number | null;
   spoke: string;
   block: number;
   timestamp: number;
@@ -43,16 +54,21 @@ export interface UserRiskSnapshot {
 export interface UserRiskTrajectoryResult {
   user: string;
   latestRiskPremium: string | null;
+  latestRiskPremiumBps: number | null;
+  latestRiskPremiumPct: number | null;
   latestRiskPremiumSpoke: string | null;
   history: UserRiskSnapshot[];
   syncedBlock: number | null;
+  network: V4SubgraphNetwork;
+  chainId: number;
 }
 
 export async function getV4UserRiskTrajectory(
   args: UserRiskTrajectoryArgs
 ): Promise<UserRiskTrajectoryResult> {
+  const network = networkOf(args.network);
   const limit = Math.min(args.limit ?? 50, 500);
-  const user = args.userAddress.toLowerCase();
+  const user = requireAddress(args.userAddress, "userAddress");
   const query = `query Q($user: Bytes!, $limit: Int!) {
     _meta { block { number } }
     user(id: $user) {
@@ -63,7 +79,7 @@ export async function getV4UserRiskTrajectory(
       }
     }
   }`;
-  const data = (await queryV4Ethereum(query, { user, limit })) as MetaBlock & {
+  const data = (await queryV4Network(network, query, { user, limit })) as MetaBlock & {
     user?: {
       latestRiskPremium: string;
       latestRiskPremiumSpoke: { id: string } | null;
@@ -77,18 +93,23 @@ export async function getV4UserRiskTrajectory(
     } | null;
   };
   const u = data.user;
+  const latest = bps(u?.latestRiskPremium ?? null);
   return {
     user,
     latestRiskPremium: u?.latestRiskPremium ?? null,
+    latestRiskPremiumBps: latest.riskPremiumBps,
+    latestRiskPremiumPct: latest.riskPremiumPct,
     latestRiskPremiumSpoke: u?.latestRiskPremiumSpoke?.id ?? null,
     history: (u?.riskPremiumHistory ?? []).map((s) => ({
       riskPremium: s.riskPremium,
+      ...bps(s.riskPremium),
       spoke: s.spoke.id,
       block: parseInt(s.block, 10),
       timestamp: parseInt(s.timestamp, 10),
       txHash: s.txHash,
     })),
     syncedBlock: data._meta?.block?.number ?? null,
+    ...source(network),
   };
 }
 
@@ -100,6 +121,7 @@ export interface LiquidationPostmortemArgs {
   txHash?: string;
   userAddress?: string;
   limit?: number;
+  network?: V4SubgraphNetwork;
 }
 
 export interface LiquidationRecord {
@@ -126,6 +148,8 @@ export interface LiquidationPostmortemResult {
   liquidations: LiquidationRecord[];
   syncedBlock: number | null;
   filterApplied: LiquidationPostmortemArgs;
+  network: V4SubgraphNetwork;
+  chainId: number;
 }
 
 export async function getV4LiquidationPostmortem(
@@ -134,10 +158,13 @@ export async function getV4LiquidationPostmortem(
   if (!args.txHash && !args.userAddress) {
     throw new Error("Provide either txHash or userAddress.");
   }
+  const network = networkOf(args.network);
   const limit = Math.min(args.limit ?? 25, 200);
+  const txHash = args.txHash ? requireTxHash(args.txHash) : undefined;
+  const userAddress = args.userAddress ? requireAddress(args.userAddress, "userAddress") : undefined;
   const whereParts: string[] = [];
-  if (args.txHash) whereParts.push(`txHash: "${args.txHash.toLowerCase()}"`);
-  if (args.userAddress) whereParts.push(`user: "${args.userAddress.toLowerCase()}"`);
+  if (txHash) whereParts.push(`txHash: "${txHash}"`);
+  if (userAddress) whereParts.push(`user: "${userAddress}"`);
   const where = whereParts.length ? `, where: { ${whereParts.join(", ")} }` : "";
 
   const query = `{
@@ -151,7 +178,7 @@ export async function getV4LiquidationPostmortem(
       premiumSharesDelta premiumOffsetRayDelta restoredPremiumRay
     }
   }`;
-  const data = (await queryV4Ethereum(query)) as MetaBlock & {
+  const data = (await queryV4Network(network, query)) as MetaBlock & {
     liquidationCalls: Array<{
       txHash: string; block: string; timestamp: string;
       spoke: { id: string }; collateralReserve: { id: string }; debtReserve: { id: string };
@@ -162,22 +189,27 @@ export async function getV4LiquidationPostmortem(
       premiumSharesDelta: string; premiumOffsetRayDelta: string; restoredPremiumRay: string;
     }>;
   };
+  const liquidations = (data.liquidationCalls ?? []).map((l) => ({
+    txHash: l.txHash, block: parseInt(l.block, 10), timestamp: parseInt(l.timestamp, 10),
+    spoke: l.spoke.id, collateralReserve: l.collateralReserve.id, debtReserve: l.debtReserve.id,
+    user: l.user.id, liquidator: l.liquidator, receiveShares: l.receiveShares,
+    debtAmountRestored: l.debtAmountRestored,
+    drawnSharesLiquidated: l.drawnSharesLiquidated,
+    collateralAmountRemoved: l.collateralAmountRemoved,
+    collateralSharesLiquidated: l.collateralSharesLiquidated,
+    collateralSharesToLiquidator: l.collateralSharesToLiquidator,
+    premiumSharesDelta: l.premiumSharesDelta,
+    premiumOffsetRayDelta: l.premiumOffsetRayDelta,
+    restoredPremiumRay: l.restoredPremiumRay,
+  }));
+  if (txHash && liquidations.length === 0) {
+    throw new Error(`No V4 liquidation found for txHash ${txHash} on ${network}.`);
+  }
   return {
-    liquidations: (data.liquidationCalls ?? []).map((l) => ({
-      txHash: l.txHash, block: parseInt(l.block, 10), timestamp: parseInt(l.timestamp, 10),
-      spoke: l.spoke.id, collateralReserve: l.collateralReserve.id, debtReserve: l.debtReserve.id,
-      user: l.user.id, liquidator: l.liquidator, receiveShares: l.receiveShares,
-      debtAmountRestored: l.debtAmountRestored,
-      drawnSharesLiquidated: l.drawnSharesLiquidated,
-      collateralAmountRemoved: l.collateralAmountRemoved,
-      collateralSharesLiquidated: l.collateralSharesLiquidated,
-      collateralSharesToLiquidator: l.collateralSharesToLiquidator,
-      premiumSharesDelta: l.premiumSharesDelta,
-      premiumOffsetRayDelta: l.premiumOffsetRayDelta,
-      restoredPremiumRay: l.restoredPremiumRay,
-    })),
+    liquidations,
     syncedBlock: data._meta?.block?.number ?? null,
-    filterApplied: args,
+    filterApplied: { ...args, txHash, userAddress, network },
+    ...source(network),
   };
 }
 
@@ -186,9 +218,10 @@ export async function getV4LiquidationPostmortem(
 // ---------------------------------------------------------------------------
 
 export interface TreasuryFlowsArgs {
-  hubName?: "Core" | "Plus" | "Prime";
+  hubName?: string;
   sinceMinutes?: number;
   limit?: number;
+  network?: V4SubgraphNetwork;
 }
 
 export interface FeeMintRow {
@@ -219,17 +252,21 @@ export type TreasuryRow = FeeMintRow | SweepRow | ReclaimRow | DeficitEliminated
 export interface TreasuryFlowsResult {
   rows: TreasuryRow[];
   syncedBlock: number | null;
-  filterApplied: TreasuryFlowsArgs;
+  filterApplied: TreasuryFlowsArgs & { hubAddress?: string };
+  network: V4SubgraphNetwork;
+  chainId: number;
 }
 
 export async function getV4TreasuryFlows(
   args: TreasuryFlowsArgs
 ): Promise<TreasuryFlowsResult> {
+  const network = networkOf(args.network);
   const limit = Math.min(args.limit ?? 25, 200);
   const filters: string[] = [];
+  let hubAddress: string | undefined;
   if (args.hubName) {
-    const addr = HUB_ADDRESS[args.hubName];
-    if (addr) filters.push(`hub: "${addr}"`);
+    hubAddress = resolveHub(network, args.hubName).address;
+    filters.push(`hub: "${hubAddress}"`);
   }
   if (args.sinceMinutes && args.sinceMinutes > 0) {
     const since = Math.floor(Date.now() / 1000) - args.sinceMinutes * 60;
@@ -257,7 +294,7 @@ export async function getV4TreasuryFlows(
     }
   }`;
 
-  const data = (await queryV4Ethereum(query)) as MetaBlock & {
+  const data = (await queryV4Network(network, query)) as MetaBlock & {
     feeMints: Array<{ txHash: string; block: string; timestamp: string; feeReceiver: string; shares: string; assets: string; hubAsset: { id: string } }>;
     sweeps: Array<{ txHash: string; block: string; timestamp: string; reinvestmentController: string; amount: string; hubAsset: { id: string } }>;
     reclaims: Array<{ txHash: string; block: string; timestamp: string; reinvestmentController: string; amount: string; hubAsset: { id: string } }>;
@@ -294,9 +331,13 @@ export async function getV4TreasuryFlows(
       shares: r.shares, deficitAmountRay: r.deficitAmountRay,
     });
   }
-  // Sort merged rows by block desc so the cap is global, not per-type
   rows.sort((a, b) => b.block - a.block);
-  return { rows: rows.slice(0, limit), syncedBlock: data._meta?.block?.number ?? null, filterApplied: args };
+  return {
+    rows: rows.slice(0, limit),
+    syncedBlock: data._meta?.block?.number ?? null,
+    filterApplied: { ...args, network, hubAddress },
+    ...source(network),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -306,6 +347,7 @@ export async function getV4TreasuryFlows(
 export interface SpokeConfigHistoryArgs {
   spokeAddress: string;
   limit?: number;
+  network?: V4SubgraphNetwork;
 }
 
 export interface SpokeConfigSnapshot {
@@ -319,16 +361,21 @@ export interface SpokeConfigSnapshot {
 
 export interface SpokeConfigHistoryResult {
   spoke: string;
+  spokeName: string | null;
   current: SpokeConfigSnapshot | null;
   history: SpokeConfigSnapshot[];
   syncedBlock: number | null;
+  network: V4SubgraphNetwork;
+  chainId: number;
 }
 
 export async function getV4SpokeConfigHistory(
   args: SpokeConfigHistoryArgs
 ): Promise<SpokeConfigHistoryResult> {
+  const network = networkOf(args.network);
   const limit = Math.min(args.limit ?? 50, 500);
-  const spoke = args.spokeAddress.toLowerCase();
+  const resolved = resolveSpokeLoose(network, args.spokeAddress);
+  const spoke = resolved.address;
   const query = `query Q($spoke: Bytes!, $limit: Int!) {
     _meta { block { number } }
     spokeLiquidationConfig(id: $spoke) {
@@ -340,7 +387,7 @@ export async function getV4SpokeConfigHistory(
       }
     }
   }`;
-  const data = (await queryV4Ethereum(query, { spoke, limit })) as MetaBlock & {
+  const data = (await queryV4Network(network, query, { spoke, limit })) as MetaBlock & {
     spokeLiquidationConfig?: {
       targetHealthFactor: string; healthFactorForMaxBonus: string;
       liquidationBonusFactor: number; updatedAtBlock: string; updatedAtTx: string;
@@ -352,20 +399,24 @@ export async function getV4SpokeConfigHistory(
     } | null;
   };
   const cfg = data.spokeLiquidationConfig;
-  const current: SpokeConfigSnapshot | null = cfg
-    ? {
-        targetHealthFactor: cfg.targetHealthFactor,
-        healthFactorForMaxBonus: cfg.healthFactorForMaxBonus,
-        liquidationBonusFactor: cfg.liquidationBonusFactor,
-        block: parseInt(cfg.updatedAtBlock, 10),
-        timestamp: 0,
-        txHash: cfg.updatedAtTx,
-      }
-    : null;
+  if (!cfg) {
+    throw new Error(
+      `No liquidation config for spoke ${resolved.displayName} (${spoke}) on ${network}.`
+    );
+  }
+  const current: SpokeConfigSnapshot = {
+    targetHealthFactor: cfg.targetHealthFactor,
+    healthFactorForMaxBonus: cfg.healthFactorForMaxBonus,
+    liquidationBonusFactor: cfg.liquidationBonusFactor,
+    block: parseInt(cfg.updatedAtBlock, 10),
+    timestamp: 0,
+    txHash: cfg.updatedAtTx,
+  };
   return {
     spoke,
+    spokeName: resolved.name === "unknown" ? null : resolved.displayName,
     current,
-    history: (cfg?.history ?? []).map((h) => ({
+    history: (cfg.history ?? []).map((h) => ({
       targetHealthFactor: h.targetHealthFactor,
       healthFactorForMaxBonus: h.healthFactorForMaxBonus,
       liquidationBonusFactor: h.liquidationBonusFactor,
@@ -374,5 +425,6 @@ export async function getV4SpokeConfigHistory(
       txHash: h.txHash,
     })),
     syncedBlock: data._meta?.block?.number ?? null,
+    ...source(network),
   };
 }

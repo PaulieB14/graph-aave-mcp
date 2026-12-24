@@ -6,8 +6,10 @@
 
 const AAVE_API = process.env.AAVE_V4_API_URL || "https://api.v4.aave.com/graphql";
 
-/** Ethereum + Base. Base is where the Coinbase Stocks hub lives. */
-export const V4_DEFAULT_CHAIN_IDS = [1, 8453] as const;
+/** Ethereum + Base + Avalanche. Matches the live V4 markets this server can also read from subgraphs. */
+export const V4_DEFAULT_CHAIN_IDS = [1, 8453, 43114] as const;
+
+export const V4_KNOWN_CHAIN_IDS = [1, 8453, 43114, 4217, 5042] as const;
 
 export function v4ChainIds(chainId?: number): number[] {
   return chainId != null ? [chainId] : [...V4_DEFAULT_CHAIN_IDS];
@@ -26,6 +28,28 @@ export class AaveV4ApiError extends Error {
     super(message);
     this.name = "AaveV4ApiError";
   }
+}
+
+export function assertV4ChainId(chainId?: number): void {
+  if (chainId == null) return;
+  if (!Number.isInteger(chainId) || chainId <= 0) {
+    throw new AaveV4ApiError(`Invalid chainId ${chainId}.`);
+  }
+}
+
+export async function assertSupportedV4ChainId(chainId?: number): Promise<void> {
+  assertV4ChainId(chainId);
+  if (chainId == null) return;
+  const data = await getV4Chains() as { chains?: Array<{ chainId: number; name: string; isTestnet?: boolean }> };
+  const chains = data.chains ?? [];
+  if (chains.some((c) => Number(c.chainId) === chainId)) return;
+  const listed = chains
+    .filter((c) => !c.isTestnet)
+    .map((c) => `${c.chainId} (${c.name})`)
+    .join(", ");
+  throw new AaveV4ApiError(
+    `Unsupported Aave V4 chainId ${chainId}. Supported chain ids: ${listed || V4_KNOWN_CHAIN_IDS.join(", ")}.`
+  );
 }
 
 export async function aaveV4Gql<T>(query: string, variables?: Record<string, unknown>): Promise<T> {
@@ -245,7 +269,7 @@ export async function getV4ProtocolHistory(window: string = "LAST_WEEK"): Promis
 // ---------------------------------------------------------------------------
 export async function getV4UserPositions(user: string, chainId?: number): Promise<unknown> {
   // UserPositionsRequestFilter is a oneof input — must have exactly ONE field.
-  // Omit chainId to cover Ethereum + Base (Coinbase Stocks included).
+  // Omit chainId to cover Ethereum + Base + Avalanche.
   const filter: Record<string, unknown> = { chainIds: v4ChainIds(chainId) };
   return gql(
     `query ($request: UserPositionsRequest!) {

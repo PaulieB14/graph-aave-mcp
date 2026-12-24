@@ -47,10 +47,10 @@ export GRAPH_API_KEY=your-key-here
 - **V3 rates** (1 tool): `compare_aave_rates`. Live borrow and supply APY across every Aave V3 mainnet market from `https://api.v3.aave.com/graphql` (no key). Default symbols are the major stablecoins. `minLiquidityUsd` / `amountUsd` keep a small pool from winning a large borrow, and warn above 20% of available liquidity. Horizon is permissioned; EtherFi and Lido restrict collateral. `excludePermissioned` drops Horizon.
 - **Where it's cheaper** (2 tools): `where_is_cheaper` compares rates. `draft_defisaver_recipe` encodes unsigned `@defisaver/sdk` calldata for a Safe or DSProxy and checks action ids against defisaver-v3-contracts mainnet (`1cd803df`). Encoded moves: Aave V3 Core/Lido/EtherFi and Spark, to those markets, Compound v3, one Morpho Blue market, or one Fluid Vault T1. Liquity V2, Maker, Sky, and Aave V4 are named from the contracts and not encoded. The recipe is a Balancer flash loan, payback, withdraw, supply, collateral switch, and borrow. It does not simulate, sign, submit, or hold keys. `where_is_cheaper` still has to pass before a move is worth signing: Ethereum only, subgraph position when `GRAPH_API_KEY` is set, otherwise the public Aave V3 API. Spark, Compound, Maker, and Sky rates are on-chain reads. Morpho and Fluid are public APIs. Liquity is the stats API. Aave V4 has no LTV in the payload, so it is not recommended. BOLD and DAI are not the same debt.
 - **Findings store** (4 tools): durable per-session findings that survive context compaction
-- **V4 API** (16 tools): Hubs, spokes, reserves, exchange rates, user positions, activities, swap quotes, claimable rewards. Hub, reserve, and user reads default to Ethereum + Base.
+- **V4 API** (16 tools): Hubs, spokes, reserves, exchange rates, user positions, activities, swap quotes, claimable rewards. Hub, reserve, and user reads default to Ethereum + Base + Avalanche and report `chainsCovered`.
 - **Loan swaps** (3 tools): `get_v4_loan_swaps`, `get_v4_loan_swap_stats`, `get_v4_borrow_swap_quote` (quote only, no order signing)
-- **V4 Omnigraph** (5 tools): hub flows, user risk trajectory, liquidation post-mortems, treasury flows, spoke config history
-- **V4 Subgraph** (6 tools, Base default / Ethereum): liquidations by liquidator/user, hub asset rates + fees, config-change history, daily hub flows, user risk premium + activity, treasury events
+- **V4 Omnigraph** (5 tools): hub flows, user risk trajectory, liquidation post-mortems, treasury flows, spoke config history. Default Ethereum; `network: "avalanche"` is supported. Ethereum hubs include Sentora and Global Dollar. Spoke name `Bluechip` is ambiguous.
+- **V4 Subgraph** (6 tools, Base default / Ethereum / Avalanche): liquidations by liquidator/user, hub asset rates + fees, config-change history, daily hub flows, user risk premium + activity, treasury events
 - **Base stocks** (2 tools): `simulate_stock_gap_shock`, `get_oracle_status`
 
 ## What's new
@@ -61,7 +61,7 @@ export GRAPH_API_KEY=your-key-here
 - `get_v3_position_risk`: live Aave V3 position risk from Pool, PoolDataProvider, and AaveOracle, including shock HF and a subgraph price warning above 2%
 - V3 `availableLiquidity` is derived (aToken − debt) and reserve answers include `_freshness` (block, timestamp, lag)
 - V3 APYs are compounded the way the Aave UI does; `supplyAPR` keeps the linear ray figure
-- V4 hub, spoke, reserve, and user reads default to Ethereum + Base (pass `chainId` to narrow)
+- V4 hub, spoke, reserve, and user reads default to Ethereum + Base + Avalanche (pass `chainId` to narrow)
 - `get_live_reserve_detail` tries several public RPCs and backs off on HTTP 429
 - Base equities: `simulate_stock_gap_shock` and `get_oracle_status` (Chainlink 24/5, weekend-update flag)
 - Loan swaps: `get_v4_loan_swaps`, `get_v4_loan_swap_stats`, and a read-only `get_v4_borrow_swap_quote`. `get_v4_user_activities` takes `types` and includes `BORROW_SWAP` by default
