@@ -112,6 +112,78 @@ test("V3 reserve detail query does not request sToken", () => {
   assert.match(src, /const sTokenField = v3Only \? ""/);
 });
 
+test("duplicate USDC symbols resolve to every exact match", async () => {
+  const lookup = await import("../../build/reserveLookup.js");
+  const rows = [
+    { id: "0xaf88", symbol: "USDC", underlyingAsset: "0xaf88d065e77c8cc2239327c5edb3a432268e5831" },
+    { id: "0xff97", symbol: "USDC", underlyingAsset: "0xff970a61a04b1ca14834a43f5de4533ebddb5cc8" },
+    { id: "0xweth", symbol: "WETH" },
+  ];
+  const exact = rows.filter((row) => lookup.reserveSymbolMatches("arbitrum", row.symbol, "usdc"));
+  assert.equal(exact.length, 2);
+  assert.deepEqual(exact.map((row) => row.underlyingAsset), [
+    "0xaf88d065e77c8cc2239327c5edb3a432268e5831",
+    "0xff970a61a04b1ca14834a43f5de4533ebddb5cc8",
+  ]);
+});
+
+test("mocked two-USDC reserve list does not throw", async () => {
+  process.env.GRAPH_API_KEY = "testkey0123456789abcdef0123456789";
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(JSON.stringify({
+    data: {
+      reserves: [
+        { id: "0xaf88d065e77c8cc2239327c5edb3a432268e58310x794a61358d6845594f94dc1db02a252b5b4814ad", symbol: "USDC", underlyingAsset: "0xaf88d065e77c8cc2239327c5edb3a432268e5831" },
+        { id: "0xff970a61a04b1ca14834a43f5de4533ebddb5cc80x794a61358d6845594f94dc1db02a252b5b4814ad", symbol: "USDC", underlyingAsset: "0xff970a61a04b1ca14834a43f5de4533ebddb5cc8" },
+      ],
+    },
+  }), { status: 200, headers: { "content-type": "application/json" } });
+  try {
+    const lookup = await import("../../build/reserveLookup.js");
+    const matches = await lookup.resolveReserveSymbols("arbitrum", "USDC");
+    assert.equal(matches.length, 2);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("WMATIC and WPOL are aliases on polygon, and WETH suggests WETH.e", async () => {
+  const lookup = await import("../../build/reserveLookup.js");
+  assert.equal(lookup.reserveSymbolMatches("polygon", "WPOL", "WMATIC"), true);
+  assert.equal(lookup.reserveSymbolMatches("ethereum", "WPOL", "WMATIC"), false);
+  assert.deepEqual(lookup.closeSymbolMatches([{ symbol: "WETH.e" }, { symbol: "USDC" }], "WETH"), ["WETH.e"]);
+});
+
+test("live dashboard formats USD and does not label ETH as dollars", async () => {
+  const live = await import("../../build/liveHealth.js");
+  const usd = live.applyLiveDashboard({ _dashboard: { collateralWeightedUSD: "$0.00", debtUSD: "$0.00", warnings: [] } }, {
+    healthFactor: "1.6222",
+    healthFactorNumber: 1.6222,
+    totalCollateral: "63826.75",
+    totalDebt: "33443.90",
+    liquidationThresholdBps: 8500,
+    baseUnit: "USD",
+    source: "on-chain",
+    asOf: {},
+  });
+  assert.equal(usd._dashboard.collateralUSD, "$63.83K");
+  assert.equal(usd._dashboard.debtUSD, "$33.44K");
+  assert.equal(usd._dashboard.collateralWeightedUSD, "$54.25K");
+  const eth = live.applyLiveDashboard({ _dashboard: { collateralWeightedUSD: "$28.08", warnings: [] } }, {
+    healthFactor: "1.9000",
+    healthFactorNumber: 1.9,
+    totalCollateral: "28.08",
+    totalDebt: "10",
+    liquidationThresholdBps: 8000,
+    baseUnit: "ETH",
+    source: "on-chain",
+    asOf: {},
+  });
+  assert.equal(eth._dashboard.collateralWeightedUSD, undefined);
+  assert.match(String(eth._dashboard.collateralETH), /ETH$/);
+  assert.doesNotMatch(JSON.stringify(eth._dashboard), /\$/);
+});
+
 test("omnigraph tools do not stamp the Ethereum deployment on every network", () => {
   const src = readFileSync(new URL("../../src/index.ts", import.meta.url), "utf8");
   assert.doesNotMatch(src, /deployment: V4_OMNIGRAPH_DEPLOYMENT_ID/);

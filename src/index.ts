@@ -63,7 +63,7 @@ import {
 import { getV4HubFlows, FlowType } from "./v4HubFlows.js";
 import { simulateHealthFactor } from "./simulateHealthFactor.js";
 import { requireAddress, requireReserveId, requireSymbol, optionalAddress } from "./inputCheck.js";
-import { canonicalSymbol, resolveReserveSymbol } from "./reserveLookup.js";
+import { reserveIdsForSymbol, resolveReserveSymbols } from "./reserveLookup.js";
 import { applyLiveDashboard, readLiveAccount } from "./liveHealth.js";
 import { oraclePrice, debtRaw, computeHealthFactor, formatHf } from "./healthFactor.js";
 import { assertSupportedV4ChainId, V4_DEFAULT_CHAIN_IDS } from "./aaveV4Api.js";
@@ -317,16 +317,19 @@ function computePositionDashboard(data: unknown, version: string = "v3"): unknow
 
     // Withdrawal liquidity check
     const util = Number(r.utilizationRate);
-    if (hasSupply && util > 0.95) {
+    // Subgraph utilization above 100% is an accounting artifact, not a cash limit.
+    // Only warn when the pool cannot cover this wallet's full balance.
+    if (hasSupply && Number.isFinite(util) && util > 0.95 && util <= 1) {
       const derived = availableRawUnits(r as unknown as Record<string, unknown>);
       const availRaw = derived?.units ?? r.availableLiquidity;
       const avail = Number(availRaw) / Math.pow(10, dec);
-      const withdrawable = Math.min(supplyBal, avail);
-      warnings.push(
-        `⚠️ ${r.symbol} pool is ${(util * 100).toFixed(0)}% utilized — ` +
-        `only ~${humanAmount(String(Math.round(withdrawable * Math.pow(10, dec))), dec, r.symbol)} ` +
-        `available to withdraw (your balance: ${humanAmount(ur.currentATokenBalance, dec, r.symbol)})`
-      );
+      if (Number.isFinite(avail) && avail < supplyBal) {
+        warnings.push(
+          `⚠️ ${r.symbol} pool is ${(util * 100).toFixed(0)}% utilized — ` +
+          `only ~${humanAmount(String(Math.round(avail * Math.pow(10, dec))), dec, r.symbol)} ` +
+          `available to withdraw (your balance: ${humanAmount(ur.currentATokenBalance, dec, r.symbol)})`
+        );
+      }
     }
 
     const pos: Record<string, unknown> = { asset: r.symbol };
@@ -373,16 +376,21 @@ function computePositionDashboard(data: unknown, version: string = "v3"): unknow
 
   const fmtUSD = (v: number) => v >= 1e6 ? "$" + (v/1e6).toFixed(2) + "M"
     : v >= 1e3 ? "$" + (v/1e3).toFixed(2) + "K" : "$" + v.toFixed(2);
+  const v2 = version === "v2";
+  const fmtBase = (v: number) => v2 ? `${v.toFixed(4)} ETH` : fmtUSD(v);
 
   d["_dashboard"] = {
     healthFactor: formatHf(hf),
     healthStatus: hf === null ? "No debt — no liquidation risk" :
       hf >= 2.0 ? "Safe" : hf >= 1.5 ? "Moderate" : hf >= 1.0 ? "High Risk" : "LIQUIDATABLE",
-    collateralWeightedUSD: fmtUSD(collateralUSD),
-    debtUSD: fmtUSD(debtUSD),
+    ...(v2
+      ? { collateralWeightedETH: fmtBase(collateralUSD), debtETH: fmtBase(debtUSD) }
+      : { collateralWeightedUSD: fmtUSD(collateralUSD), debtUSD: fmtUSD(debtUSD) }),
     activePositions: positions,
     warnings: warnings.length > 0 ? warnings : ["No warnings — position looks healthy."],
-    note: "USD values from on-chain price oracle (USD × 1e8). Health factor uses on-chain liquidation thresholds.",
+    note: v2
+      ? "V2 subgraph prices are ETH-denominated. These dashboard totals are an estimate until the live pool read succeeds."
+      : "USD values from the subgraph oracle snapshot (USD × 1e8). Health factor uses subgraph liquidation thresholds.",
   };
 
   return d;
@@ -594,10 +602,10 @@ server.registerTool(
 
       // Fantom uses Messari standardized schema (markets, not reserves)
       if (cfg.isMessari) {
-        const resolved = await resolveReserveSymbol(chain, symbolNorm);
-        const query = `query($id: String!) {
+        const resolved = await resolveReserveSymbols(chain, symbolNorm);
+        const query = `query($ids: [String!]) {
           _meta { block { number timestamp } }
-          markets(where: { id: $id }, first: 5) {
+          markets(where: { id_in: $ids }, first: 20) {
             id
             name
             isActive
@@ -613,23 +621,23 @@ server.registerTool(
             rates { side type rate }
           }
         }`;
-        const data = await queryConfiguredChain(cfg, query, { id: resolved.id }) as { markets?: unknown[] };
+        const data = await queryConfiguredChain(cfg, query, { ids: resolved.map((row) => row.id) }) as { markets?: unknown[] };
         if (!data.markets?.length) {
           throw new Error(`Unknown reserve symbol "${symbolNorm}" on ${chain}.`);
         }
         return textResult(annotateReserves(attachSubgraphMeta(data)));
       }
 
-      const resolved = await resolveReserveSymbol(chain, symbolNorm);
+      const resolved = await resolveReserveSymbols(chain, symbolNorm);
       const v3Only = cfg.hasIsPaused !== false;
       const isPausedField = v3Only ? "\n          isPaused" : "";
       const updatedField = v3Only ? "\n          lastUpdateTimestamp" : "";
       const lifetimeFields = v3Only ? "\n          lifetimeSuppliersInterestEarned\n          lifetimeFlashLoanPremium" : "";
       // V3 reserves can have a null sToken. Requesting it fails the whole query.
       const sTokenField = v3Only ? "" : "\n          sToken { id }";
-      const query = `query($id: String!) {
+      const query = `query($ids: [String!]) {
         _meta { block { number timestamp } }
-        reserves(where: { id: $id }) {
+        reserves(where: { id_in: $ids }) {
           id
           symbol
           name
@@ -664,7 +672,7 @@ server.registerTool(
           lifetimeFlashLoans
         }
       }`;
-      const data = await queryConfiguredChain(cfg, query, { id: resolved.id }) as { reserves?: unknown[]; markets?: unknown[] };
+      const data = await queryConfiguredChain(cfg, query, { ids: resolved.map((row) => row.id) }) as { reserves?: unknown[]; markets?: unknown[] };
       const rows = data.reserves ?? data.markets ?? [];
       if (!rows.length) {
         throw new Error(`Unknown reserve symbol "${symbolNorm}" on ${chain}.`);
@@ -846,13 +854,13 @@ server.registerTool(
     try {
       const cfg = CHAINS[chain];
       const user = optionalAddress(userAddress, "userAddress");
-      const symbol = await canonicalSymbol(chain, reserveSymbol ? requireSymbol(reserveSymbol, "reserveSymbol") : undefined);
+      const reserveIds = await reserveIdsForSymbol(chain, reserveSymbol ? requireSymbol(reserveSymbol, "reserveSymbol") : undefined);
 
       // Fantom uses Messari schema (account/asset instead of user/reserve)
       if (cfg.isMessari) {
         const messariFilters: string[] = [];
         if (user) messariFilters.push(`account: "${user}"`);
-        if (symbol) messariFilters.push(`asset_: { symbol: "${symbol}" }`);
+        if (reserveSymbol) messariFilters.push(`asset_: { symbol_in: [${(await resolveReserveSymbols(chain, reserveSymbol)).map((row) => `"${row.symbol}"`).join(", ")}] }`);
         const messariWhere = messariFilters.length > 0 ? `, where: { ${messariFilters.join(", ")} }` : "";
         const query = `{
           borrows(first: ${first}, orderBy: timestamp, orderDirection: desc${messariWhere}) {
@@ -870,8 +878,8 @@ server.registerTool(
 
       const filters: string[] = [];
       if (user) filters.push(`user: "${user}"`);
-      if (symbol)
-        filters.push(`reserve_: { symbol: "${symbol}" }`);
+      if (reserveIds)
+        filters.push(`reserve_in: [${reserveIds.map((id) => `"${id}"`).join(", ")}]`);
       const where =
         filters.length > 0 ? `, where: { ${filters.join(", ")} }` : "";
 
@@ -931,11 +939,11 @@ server.registerTool(
     try {
       const cfg = CHAINS[chain];
       const user = optionalAddress(userAddress, "userAddress");
-      const symbol = await canonicalSymbol(chain, reserveSymbol ? requireSymbol(reserveSymbol, "reserveSymbol") : undefined);
+      const reserveIds = await reserveIdsForSymbol(chain, reserveSymbol ? requireSymbol(reserveSymbol, "reserveSymbol") : undefined);
       const filters: string[] = [];
       if (user) filters.push(`user: "${user}"`);
-      if (symbol)
-        filters.push(`reserve_: { symbol: "${symbol}" }`);
+      if (reserveIds)
+        filters.push(`reserve_in: [${reserveIds.map((id) => `"${id}"`).join(", ")}]`);
       const where =
         filters.length > 0 ? `, where: { ${filters.join(", ")} }` : "";
 
@@ -943,7 +951,7 @@ server.registerTool(
       if (cfg.isMessari) {
         const messariFilters: string[] = [];
         if (user) messariFilters.push(`account: "${user}"`);
-        if (symbol) messariFilters.push(`asset_: { symbol: "${symbol}" }`);
+        if (reserveSymbol) messariFilters.push(`asset_: { symbol_in: [${(await resolveReserveSymbols(chain, reserveSymbol)).map((row) => `"${row.symbol}"`).join(", ")}] }`);
         const messariWhere = messariFilters.length > 0 ? `, where: { ${messariFilters.join(", ")} }` : "";
         const query = `{
           deposits(first: ${first}, orderBy: timestamp, orderDirection: desc${messariWhere}) {
@@ -1102,13 +1110,13 @@ server.registerTool(
     try {
       const cfg = CHAINS[chain];
       const user = optionalAddress(userAddress, "userAddress");
-      const symbol = await canonicalSymbol(chain, reserveSymbol ? requireSymbol(reserveSymbol, "reserveSymbol") : undefined);
+      const reserveIds = await reserveIdsForSymbol(chain, reserveSymbol ? requireSymbol(reserveSymbol, "reserveSymbol") : undefined);
 
       // Fantom uses Messari schema (account/asset instead of user/reserve)
       if (cfg.isMessari) {
         const messariFilters: string[] = [];
         if (user) messariFilters.push(`account: "${user}"`);
-        if (symbol) messariFilters.push(`asset_: { symbol: "${symbol}" }`);
+        if (reserveSymbol) messariFilters.push(`asset_: { symbol_in: [${(await resolveReserveSymbols(chain, reserveSymbol)).map((row) => `"${row.symbol}"`).join(", ")}] }`);
         const messariWhere = messariFilters.length > 0 ? `, where: { ${messariFilters.join(", ")} }` : "";
         const query = `{
           repays(first: ${first}, orderBy: timestamp, orderDirection: desc${messariWhere}) {
@@ -1126,8 +1134,8 @@ server.registerTool(
 
       const filters: string[] = [];
       if (user) filters.push(`user: "${user}"`);
-      if (symbol)
-        filters.push(`reserve_: { symbol: "${symbol}" }`);
+      if (reserveIds)
+        filters.push(`reserve_in: [${reserveIds.map((id) => `"${id}"`).join(", ")}]`);
       const where =
         filters.length > 0 ? `, where: { ${filters.join(", ")} }` : "";
 

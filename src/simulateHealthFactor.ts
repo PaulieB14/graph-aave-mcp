@@ -13,6 +13,7 @@ import { rpcClientFor } from "./rpcClient.js";
 import { parseAbi } from "viem";
 import { readLiveAccount, readV2Legs, V2_POOLS } from "./liveHealth.js";
 import { symbolsEqual } from "./inputCheck.js";
+import { closeSymbolMatches, reserveSymbolMatches } from "./reserveLookup.js";
 
 const TOKEN_ABI = parseAbi([
   "function getAllReservesTokens() view returns ((string symbol, address tokenAddress)[])",
@@ -37,8 +38,8 @@ export interface SimulateHealthFactorInput {
   priceChangePct: number;
 }
 
-function symbolMatch(symbol: string, target: string): boolean {
-  return symbolsEqual(symbol, target);
+function symbolMatch(chain: string, symbol: string, target: string): boolean {
+  return reserveSymbolMatches(chain, symbol, target) || symbolsEqual(symbol, target);
 }
 
 async function simulateFromLiveV3(input: SimulateHealthFactorInput) {
@@ -48,8 +49,12 @@ async function simulateFromLiveV3(input: SimulateHealthFactorInput) {
   });
   const target = input.assetSymbol.trim();
   const symbols = await marketSymbols(input.chain);
-  if (symbols.length > 0 && !symbols.some((symbol) => symbolMatch(symbol, target))) {
-    throw new Error(`Unknown asset symbol "${input.assetSymbol}" on ${input.chain}.`);
+  if (symbols.length > 0 && !symbols.some((symbol) => symbolMatch(input.chain, symbol, target))) {
+    const close = closeSymbolMatches(symbols.map((symbol) => ({ symbol })), target);
+    throw new Error(
+      `Unknown asset symbol "${input.assetSymbol}" on ${input.chain}.` +
+        (close.length ? ` Close matches: ${close.join(", ")}.` : "")
+    );
   }
   const collateral = (report.collateral ?? []) as Array<{
     symbol: string;
@@ -59,7 +64,7 @@ async function simulateFromLiveV3(input: SimulateHealthFactorInput) {
     countsTowardHealthFactor?: boolean;
   }>;
   const debt = (report.debt ?? []) as Array<{ symbol: string; usd: number }>;
-  const held = [...collateral, ...debt].some((row) => symbolMatch(row.symbol, target));
+  const held = [...collateral, ...debt].some((row) => symbolMatch(input.chain, row.symbol, target));
   const known = [...collateral, ...debt].map((row) => row.symbol);
 
   const multiplier = 1 + input.priceChangePct / 100;
@@ -72,12 +77,12 @@ async function simulateFromLiveV3(input: SimulateHealthFactorInput) {
     const usd = Number(leg.usd) || 0;
     const weighted = usd * Number(leg.liquidationThreshold);
     collateralNow += weighted;
-    collateralAfter += symbolMatch(leg.symbol, target) ? weighted * multiplier : weighted;
+    collateralAfter += symbolMatch(input.chain, leg.symbol, target) ? weighted * multiplier : weighted;
   }
   for (const leg of debt) {
     const usd = Number(leg.usd) || 0;
     debtNow += usd;
-    debtAfter += symbolMatch(leg.symbol, target) ? usd * multiplier : usd;
+    debtAfter += symbolMatch(input.chain, leg.symbol, target) ? usd * multiplier : usd;
   }
 
   const protocolHf = report.account?.healthFactor;
@@ -123,7 +128,7 @@ async function simulateFromSubgraph(input: SimulateHealthFactorInput) {
   }
   const addr = requireAddress(input.userAddress, "userAddress");
   const symbol = requireSymbol(input.assetSymbol, "assetSymbol");
-  const query = `query Q($user: String!, $symbol: String!) {
+  const query = `query Q($user: String!) {
     userReserves(where: { user: $user }, first: 100) {
       reserve {
         symbol
@@ -137,9 +142,9 @@ async function simulateFromSubgraph(input: SimulateHealthFactorInput) {
       currentStableDebt
       currentTotalDebt
     }
-    reserves(where: { symbol_contains_nocase: $symbol }, first: 25) { symbol }
+    reserves(first: 1000) { symbol }
   }`;
-  const data = (await queryConfiguredChain(cfg, query, { user: addr, symbol })) as {
+  const data = (await queryConfiguredChain(cfg, query, { user: addr })) as {
     userReserves: Array<{
       reserve: {
         symbol: string;
@@ -159,9 +164,13 @@ async function simulateFromSubgraph(input: SimulateHealthFactorInput) {
   if (!data.userReserves || data.userReserves.length === 0) {
     throw new Error("No AAVE positions found for this address on this chain.");
   }
-  const exact = (data.reserves ?? []).filter((row) => symbolsEqual(row.symbol, symbol));
+  const exact = (data.reserves ?? []).filter((row) => symbolMatch(input.chain, row.symbol, symbol));
   if (exact.length === 0) {
-    throw new Error(`Unknown asset symbol "${symbol}" on ${input.chain}.`);
+    const close = closeSymbolMatches(data.reserves ?? [], symbol);
+    throw new Error(
+      `Unknown asset symbol "${symbol}" on ${input.chain}.` +
+        (close.length ? ` Close matches: ${close.join(", ")}.` : "")
+    );
   }
   const canonical = exact[0].symbol;
 
@@ -175,7 +184,12 @@ async function simulateFromSubgraph(input: SimulateHealthFactorInput) {
     totalDebt: debtRaw(ur),
   }));
 
-  const { current, simulated, assetHeld } = simulatePriceChange(legs, canonical, input.priceChangePct);
+  const { current, simulated, assetHeld } = simulatePriceChange(
+    legs,
+    canonical,
+    input.priceChangePct,
+    (legSymbol, target) => symbolMatch(input.chain, legSymbol, target)
+  );
   return {
     chain: input.chain,
     userAddress: addr,
@@ -243,8 +257,13 @@ async function simulateFromLiveV2(input: SimulateHealthFactorInput) {
   const live = await readLiveAccount(input.chain, input.userAddress);
   const legs = await readV2Legs(input.chain, input.userAddress);
   const target = input.assetSymbol.trim();
-  const held = legs.some((leg) => symbolsEqual(leg.symbol, target));
-  const simulated = simulatePriceChange(legs, target, input.priceChangePct);
+  const held = legs.some((leg) => symbolMatch(input.chain, leg.symbol, target));
+  const simulated = simulatePriceChange(
+    legs,
+    target,
+    input.priceChangePct,
+    (legSymbol, want) => symbolMatch(input.chain, legSymbol, want)
+  );
   return {
     chain: input.chain,
     userAddress: requireAddress(input.userAddress, "userAddress"),

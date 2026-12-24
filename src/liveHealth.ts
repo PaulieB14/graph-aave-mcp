@@ -48,6 +48,7 @@ export interface LiveAccount {
   healthFactorNumber: number | null;
   totalCollateral: string;
   totalDebt: string;
+  liquidationThresholdBps: number;
   baseUnit: "USD" | "ETH";
   source: "on-chain";
   asOf: unknown;
@@ -70,6 +71,7 @@ export async function readLiveAccount(chain: string, userAddress: string): Promi
     healthFactorNumber: hf === "infinity" ? null : Number(hf),
     totalCollateral: live.data.totalCollateralBaseHuman,
     totalDebt: live.data.totalDebtBaseHuman,
+    liquidationThresholdBps: Number(live.data.currentLiquidationThreshold),
     baseUnit: "USD",
     source: "on-chain",
     asOf: live.as_of,
@@ -81,7 +83,7 @@ async function readV2Account(chain: string, user: string): Promise<LiveAccount> 
   return withRpcRetry(cfg.rpcChain, async () => {
     const client = rpcClient(cfg.rpcChain);
     const block = await client.getBlock();
-    const [collateral, debt, , , , healthFactor] = await client.readContract({
+    const [collateral, debt, , liquidationThreshold, , healthFactor] = await client.readContract({
       address: cfg.pool,
       abi: POOL_ABI,
       functionName: "getUserAccountData",
@@ -93,6 +95,7 @@ async function readV2Account(chain: string, user: string): Promise<LiveAccount> 
       healthFactorNumber: infinite ? null : Number(fmt(healthFactor, 18)),
       totalCollateral: fmt(collateral, 18),
       totalDebt: fmt(debt, 18),
+      liquidationThresholdBps: Number(liquidationThreshold),
       baseUnit: "ETH" as const,
       source: "on-chain" as const,
       asOf: { chain, block: block.number.toString(), source: "rpc" },
@@ -183,17 +186,39 @@ export async function readV2Legs(chain: string, userAddress: string): Promise<Li
   });
 }
 
+export function formatBase(value: number, unit: "USD" | "ETH"): string {
+  if (unit === "ETH") {
+    return `${value >= 1000 ? value.toFixed(2) : value.toFixed(4).replace(/0+$/, "").replace(/\.$/, "")} ETH`;
+  }
+  if (value >= 1e6) return "$" + (value / 1e6).toFixed(2) + "M";
+  if (value >= 1e3) return "$" + (value / 1e3).toFixed(2) + "K";
+  return "$" + value.toFixed(2);
+}
+
 export function applyLiveDashboard(
   payload: Record<string, unknown>,
   live: LiveAccount
 ): Record<string, unknown> {
   const dash = { ...((payload._dashboard as Record<string, unknown>) ?? {}) };
   const hf = live.healthFactorNumber;
+  const collateral = Number(live.totalCollateral);
+  const debt = Number(live.totalDebt);
+  const weighted = collateral * (live.liquidationThresholdBps / 10000);
   dash.healthFactor = live.healthFactorNumber == null ? live.healthFactor : live.healthFactorNumber.toFixed(4);
   dash.healthStatus = hf == null ? "No debt — no liquidation risk" :
     hf >= 2 ? "Safe" : hf >= 1.5 ? "Moderate" : hf >= 1 ? "High Risk" : "LIQUIDATABLE";
-  dash.collateralUSD = live.baseUnit === "USD" ? live.totalCollateral : undefined;
-  dash.debtUSD = live.baseUnit === "USD" ? live.totalDebt : undefined;
+  delete dash.collateralWeightedUSD;
+  delete dash.debtUSD;
+  delete dash.collateralUSD;
+  if (live.baseUnit === "USD") {
+    dash.collateralUSD = formatBase(collateral, "USD");
+    dash.debtUSD = formatBase(debt, "USD");
+    dash.collateralWeightedUSD = formatBase(weighted, "USD");
+  } else {
+    dash.collateralETH = formatBase(collateral, "ETH");
+    dash.debtETH = formatBase(debt, "ETH");
+    dash.collateralWeightedETH = formatBase(weighted, "ETH");
+  }
   dash.collateralBase = live.totalCollateral;
   dash.debtBase = live.totalDebt;
   dash.baseUnit = live.baseUnit;

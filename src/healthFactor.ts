@@ -83,18 +83,20 @@ export function computeHealthFactor(legs: HfLeg[]): HfResult {
 export function simulatePriceChange(
   legs: HfLeg[],
   assetSymbol: string,
-  priceChangePct: number
+  priceChangePct: number,
+  matches: (symbol: string, target: string) => boolean = (symbol, target) =>
+    symbol.trim().toLowerCase() === target.trim().toLowerCase()
 ): { current: HfResult; simulated: HfResult; assetHeld: boolean } {
-  const target = assetSymbol.trim().toUpperCase();
+  const target = assetSymbol.trim();
   const current = computeHealthFactor(legs);
   const assetHeld = legs.some((leg) => {
-    if (leg.symbol.toUpperCase() !== target) return false;
+    if (!matches(leg.symbol, target)) return false;
     const scale = 10 ** (leg.decimals > 0 ? leg.decimals : 0);
     return Number(leg.aTokenBalance) / scale > 0 || Number(leg.totalDebt) / scale > 0;
   });
   const multiplier = 1 + priceChangePct / 100;
   const shocked = legs.map((leg) =>
-    leg.symbol.toUpperCase() === target ? { ...leg, price: leg.price * multiplier } : leg
+    matches(leg.symbol, target) ? { ...leg, price: leg.price * multiplier } : leg
   );
   return { current, simulated: computeHealthFactor(shocked), assetHeld };
 }
