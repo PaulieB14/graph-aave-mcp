@@ -41,7 +41,7 @@ export function requireSymbol(input: string, label = "symbol"): string {
 /**
  * V2/V3 reserve ids from get_aave_reserves are underlying + pool, and both
  * halves keep their 0x prefix: 0x<40 hex>0x<40 hex>. Also accept a bare
- * 20-byte market address (Fantom) and the same ids without prefixes.
+ * 20-byte address and the same ids without prefixes.
  */
 export function requireReserveId(input: string): string {
   const raw = typeof input === "string" ? input.trim().toLowerCase() : "";

@@ -43,20 +43,6 @@ export async function resolveReserveSymbols(chain: string, symbol: string): Prom
   const cfg = CHAINS[chain];
   if (!cfg) throw new Error(`Unknown chain: ${chain}`);
   const want = requireSymbol(symbol);
-  if (cfg.isMessari) {
-    const data = await queryConfiguredChain(
-      cfg,
-      `query { markets(first: 1000) { id name inputToken { symbol } } }`
-    ) as { markets?: Array<{ id: string; name: string; inputToken?: { symbol?: string } }> };
-    const rows = (data.markets ?? []).map((m) => ({
-      id: m.id,
-      symbol: m.inputToken?.symbol ?? m.name,
-    }));
-    const exact = rows.filter((row) => reserveSymbolMatches(chain, row.symbol, want) || symbolsEqual(row.symbol, want));
-    if (exact.length) return exact;
-    throw unknownSymbolError(chain, want, rows);
-  }
-
   const data = await queryConfiguredChain(
     cfg,
     `query { reserves(first: 1000) { id symbol underlyingAsset } }`

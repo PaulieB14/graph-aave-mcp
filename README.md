@@ -36,7 +36,7 @@ Covers lending markets, user positions, health factors, **cross-chain liquidatio
 
 | Source | Version | What it provides | Auth |
 |--------|---------|------------------|------|
-| **The Graph subgraphs** | V2/V3 | 11 subgraphs across 7 chains — reserves, positions, events, governance | `GRAPH_API_KEY` (free) |
+| **The Graph subgraphs** | V2/V3 | 10 subgraphs across 6 chains — reserves, positions, events, governance | `GRAPH_API_KEY` (free) |
 | **Liquidation Risk subgraphs** | Risk Intelligence | 5 chains, queried by permanent subgraph ID — health factors, risk scores, risk alerts, protocol risk stats | `GRAPH_API_KEY` (free) |
 | **Aave V4 API** | V4 | Hubs, spokes, reserves, exchange rates, user positions, activities, swap quotes, rewards | None needed |
 | **V4 Omnigraph subgraph** | V4 | Hub↔Spoke flow events, per-user risk-premium history, liquidation post-mortems, treasury/fee/deficit accounting, spoke config governance trail | `GRAPH_API_KEY` (free) |
@@ -147,7 +147,6 @@ Free Graph API key: [thegraph.com/studio](https://thegraph.com/studio/) (100K qu
 | Ethereum | V2 | 701K |
 | Polygon | V2 | 216K |
 | Avalanche | V2 | 133K |
-| Fantom | V3 (Messari) | 13K — currently unavailable: subgraph has no allocations |
 | Ethereum | Governance V3 | 486K |
 
 Avalanche V3 and V2 are queried by subgraph ID (`https://gateway.thegraph.com/api/subgraphs/id/…` with `GRAPH_API_KEY`), so a republish stays current. V3 is `2h9woxy8RTjHu1HJsCEnmzpPHFArU33avmUh4f71JpVn`. V2 is `EZvK18pMhwiCjxwesRLTg81fP33WnR6BnZe5Cvma3H1C`. On Avalanche V2, `totalLiquidity` and `totalDeposits` are negative for USDC.e, WAVAX, USDT.e, and DAI.e; reserve tools report TVL as available liquidity plus total debt.

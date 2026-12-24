@@ -189,9 +189,10 @@ test("omnigraph tools do not stamp the Ethereum deployment on every network", ()
   assert.doesNotMatch(src, /deployment: V4_OMNIGRAPH_DEPLOYMENT_ID/);
 });
 
-test("Fantom stays listed and is marked unavailable", () => {
-  assert.ok(chains.LENDING_CHAIN_NAMES.includes("fantom"));
-  assert.match(chains.CHAINS.fantom.unavailableReason, /no allocations/);
+test("Fantom is not a supported chain", () => {
+  assert.equal(chains.LENDING_CHAIN_NAMES.includes("fantom"), false);
+  assert.equal(Object.hasOwn(chains.CHAINS, "fantom"), false);
+  assert.equal(chains.CHAIN_NAMES.includes("fantom"), false);
 });
 
 test("hub flow source rejects unresolved spoke filters", () => {
