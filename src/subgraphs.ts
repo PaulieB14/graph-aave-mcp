@@ -15,9 +15,6 @@ export interface ChainConfig {
   keyEntities: string[];
   isGovernance?: boolean;
   hasIsPaused?: boolean; // false = V2-style schema, no isPaused field
-  isMessari?: boolean;   // true = Messari standardized schema (markets, not reserves)
-  /** When set, list_aave_chains reports the deployment as currently unusable. */
-  unavailableReason?: string;
   /**
    * Avalanche V2: totalLiquidity and totalDeposits are negative on some reserves
    * (USDC.e, WAVAX, USDT.e, DAI.e). Reported TVL is availableLiquidity + total debt.
@@ -171,24 +168,6 @@ export const CHAINS: Record<string, ChainConfig> = {
     hasIsPaused: false,
     tvlFromAvailablePlusDebt: true,
   },
-  fantom: {
-    name: "AAVE Protocol V3 Fantom",
-    chain: "Fantom",
-    version: "v3",
-    subgraphId: "QmNTzi2eFS2boHFFY372xrxGHNM8yPjF26H3eUxWTtnvoA",
-    queries30d: 13_240,
-    description:
-      "AAVE V3 on Fantom — 13K queries/30d. Smaller Fantom deployment. " +
-      "Uses Messari standardized schema: markets (not reserves), flashloans (lowercase). " +
-      "As of 2026-12-24 the gateway reports this deployment has no allocations.",
-    unavailableReason:
-      "Fantom subgraph is currently unavailable: subgraph not found: no allocations. The chain stays listed so the gap is visible.",
-    keyEntities: [
-      "market (name, inputToken, totalValueLockedUSD, totalBorrowBalanceUSD, rates, maximumLTV, liquidationThreshold)",
-    ],
-    hasIsPaused: false,
-    isMessari: true,
-  },
   governance: {
     name: "AAVE Governance V3 (Ethereum)",
     chain: "Ethereum",
@@ -232,7 +211,7 @@ export async function queryConfiguredChain(
     if (/no allocations|subgraph not found/i.test(msg)) {
       throw new Error(
         `${cfg.name} is currently unavailable: ${msg}. ` +
-          (cfg.unavailableReason ?? "The subgraph deployment has no active allocations.")
+          "The subgraph deployment has no active allocations."
       );
     }
     throw err;

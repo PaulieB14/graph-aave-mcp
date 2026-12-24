@@ -123,9 +123,6 @@ async function simulateFromLiveV3(input: SimulateHealthFactorInput) {
 async function simulateFromSubgraph(input: SimulateHealthFactorInput) {
   const cfg = CHAINS[input.chain];
   if (!cfg) throw new Error(`Unknown chain: ${input.chain}`);
-  if (cfg.isMessari) {
-    throw new Error("Fantom uses a Messari subgraph schema that does not index userReserves. Health factor simulation is not available for Fantom.");
-  }
   const addr = requireAddress(input.userAddress, "userAddress");
   const symbol = requireSymbol(input.assetSymbol, "assetSymbol");
   const query = `query Q($user: String!) {

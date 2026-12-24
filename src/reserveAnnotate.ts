@@ -115,11 +115,7 @@ export function annotateReserves(data: unknown, opts?: AnnotateOptions): unknown
   if (!data || typeof data !== "object") return data;
   const d = data as Record<string, unknown>;
 
-  const key = Array.isArray(d["reserves"])
-    ? "reserves"
-    : Array.isArray(d["markets"])
-    ? "markets"
-    : null;
+  const key = Array.isArray(d["reserves"]) ? "reserves" : null;
   if (!key) return data;
 
   const reserves = d[key] as Array<Record<string, unknown>>;

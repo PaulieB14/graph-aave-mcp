@@ -217,11 +217,7 @@ function shapeReserves(
 ): unknown {
   if (!data || typeof data !== "object") return data;
   const d = { ...(data as Record<string, unknown>) };
-  const key = Array.isArray(d["reserves"])
-    ? "reserves"
-    : Array.isArray(d["markets"])
-    ? "markets"
-    : null;
+  const key = Array.isArray(d["reserves"]) ? "reserves" : null;
   if (!key) return data;
 
   let rows = d[key] as Array<Record<string, unknown>>;
@@ -407,7 +403,7 @@ server.registerTool(
       "or needs to discover available AAVE deployments. " +
       "Returns all supported chains with their subgraph IDs, protocol version (V2/V3), " +
       "chain name, 30-day query volume, and key entities. " +
-      "Chains: Ethereum, Base, Arbitrum, Polygon, Optimism, Avalanche, Fantom (V3 + V2 legacy), " +
+      "Chains: Ethereum, Base, Arbitrum, Polygon, Optimism, Avalanche (V3 + V2 legacy), " +
       "plus AAVE Governance V3. Always call this first if chain is ambiguous.",
   },
   async () => {
@@ -423,8 +419,7 @@ server.registerTool(
         isGovernance: cfg.isGovernance ?? false,
         description: cfg.description,
         keyEntities: cfg.keyEntities,
-        available: !cfg.unavailableReason,
-        ...(cfg.unavailableReason ? { unavailableReason: cfg.unavailableReason } : {}),
+        available: true,
       }))
       .sort((a, b) => b.queries30d - a.queries30d);
     return textResult(list);
@@ -492,33 +487,6 @@ server.registerTool(
   async ({ chain, includeInactive, symbols, limit, compact }) => {
     try {
       const cfg = CHAINS[chain];
-
-      // Fantom uses Messari standardized schema (markets, not reserves)
-      if (cfg.isMessari) {
-        const activeFilter = includeInactive ? "" : ", where: { isActive: true }";
-        const query = `{
-          _meta { block { number timestamp } }
-          markets(first: 100, orderBy: totalValueLockedUSD, orderDirection: desc${activeFilter}) {
-            id
-            name
-            isActive
-            canBorrowFrom
-            canUseAsCollateral
-            maximumLTV
-            liquidationThreshold
-            liquidationPenalty
-            totalValueLockedUSD
-            totalBorrowBalanceUSD
-            totalDepositBalanceUSD
-            inputToken { id symbol name decimals }
-            rates { side type rate }
-          }
-        }`;
-        const data = await queryConfiguredChain(cfg, query);
-        return textResult(
-          shapeReserves(annotateReserves(attachSubgraphMeta(data)), { symbols, limit, compact })
-        );
-      }
 
       const isPausedField = cfg.hasIsPaused !== false ? "\n          isPaused" : "";
       const updatedField = cfg.hasIsPaused !== false ? "\n          lastUpdateTimestamp" : "";
@@ -599,34 +567,6 @@ server.registerTool(
     try {
       const cfg = CHAINS[chain];
       const symbolNorm = requireSymbol(symbol);
-
-      // Fantom uses Messari standardized schema (markets, not reserves)
-      if (cfg.isMessari) {
-        const resolved = await resolveReserveSymbols(chain, symbolNorm);
-        const query = `query($ids: [String!]) {
-          _meta { block { number timestamp } }
-          markets(where: { id_in: $ids }, first: 20) {
-            id
-            name
-            isActive
-            canBorrowFrom
-            canUseAsCollateral
-            maximumLTV
-            liquidationThreshold
-            liquidationPenalty
-            totalValueLockedUSD
-            totalBorrowBalanceUSD
-            totalDepositBalanceUSD
-            inputToken { id symbol name decimals }
-            rates { side type rate }
-          }
-        }`;
-        const data = await queryConfiguredChain(cfg, query, { ids: resolved.map((row) => row.id) }) as { markets?: unknown[] };
-        if (!data.markets?.length) {
-          throw new Error(`Unknown reserve symbol "${symbolNorm}" on ${chain}.`);
-        }
-        return textResult(annotateReserves(attachSubgraphMeta(data)));
-      }
 
       const resolved = await resolveReserveSymbols(chain, symbolNorm);
       const v3Only = cfg.hasIsPaused !== false;
@@ -715,9 +655,6 @@ server.registerTool(
   async ({ chain, userAddress }) => {
     try {
       const cfg = CHAINS[chain];
-      if (cfg.isMessari) {
-        return textResult({ error: "Fantom uses a Messari subgraph schema that does not index userReserves. Use query_aave_subgraph with the 'positions' entity to query user positions on Fantom." });
-      }
       const addr = requireAddress(userAddress, "userAddress");
       const eModeField = cfg.hasIsPaused !== false
         ? "\n          eModeCategoryId { id label ltv liquidationThreshold }" : "";
@@ -856,26 +793,6 @@ server.registerTool(
       const user = optionalAddress(userAddress, "userAddress");
       const reserveIds = await reserveIdsForSymbol(chain, reserveSymbol ? requireSymbol(reserveSymbol, "reserveSymbol") : undefined);
 
-      // Fantom uses Messari schema (account/asset instead of user/reserve)
-      if (cfg.isMessari) {
-        const messariFilters: string[] = [];
-        if (user) messariFilters.push(`account: "${user}"`);
-        if (reserveSymbol) messariFilters.push(`asset_: { symbol_in: [${(await resolveReserveSymbols(chain, reserveSymbol)).map((row) => `"${row.symbol}"`).join(", ")}] }`);
-        const messariWhere = messariFilters.length > 0 ? `, where: { ${messariFilters.join(", ")} }` : "";
-        const query = `{
-          borrows(first: ${first}, orderBy: timestamp, orderDirection: desc${messariWhere}) {
-            id
-            timestamp
-            account { id }
-            asset { symbol name decimals }
-            amount
-            amountUSD
-          }
-        }`;
-        const data = await queryConfiguredChain(cfg, query);
-        return textResult(data);
-      }
-
       const filters: string[] = [];
       if (user) filters.push(`user: "${user}"`);
       if (reserveIds)
@@ -947,26 +864,6 @@ server.registerTool(
       const where =
         filters.length > 0 ? `, where: { ${filters.join(", ")} }` : "";
 
-      // Fantom uses Messari schema (deposits entity with different fields)
-      if (cfg.isMessari) {
-        const messariFilters: string[] = [];
-        if (user) messariFilters.push(`account: "${user}"`);
-        if (reserveSymbol) messariFilters.push(`asset_: { symbol_in: [${(await resolveReserveSymbols(chain, reserveSymbol)).map((row) => `"${row.symbol}"`).join(", ")}] }`);
-        const messariWhere = messariFilters.length > 0 ? `, where: { ${messariFilters.join(", ")} }` : "";
-        const query = `{
-          deposits(first: ${first}, orderBy: timestamp, orderDirection: desc${messariWhere}) {
-            id
-            timestamp
-            account { id }
-            asset { symbol name decimals }
-            amount
-            amountUSD
-          }
-        }`;
-        const data = await queryConfiguredChain(cfg, query);
-        return textResult(data);
-      }
-
       // V2 uses "deposit" entity, V3 uses "supply"
       const entity = cfg.version === "v2" ? "deposits" : "supplies";
 
@@ -1025,28 +922,6 @@ server.registerTool(
       const cfg = CHAINS[chain];
       const user = optionalAddress(userAddress, "userAddress");
       const liq = optionalAddress(liquidator, "liquidator");
-
-      // Fantom uses Messari schema (liquidates entity)
-      if (cfg.isMessari) {
-        const messariFilters: string[] = [];
-        if (user) messariFilters.push(`liquidatee_: { id: "${user}" }`);
-        if (liq) messariFilters.push(`liquidator_: { id: "${liq}" }`);
-        const messariWhere = messariFilters.length > 0 ? `, where: { ${messariFilters.join(", ")} }` : "";
-        const query = `{
-          liquidates(first: ${first}, orderBy: timestamp, orderDirection: desc${messariWhere}) {
-            id
-            timestamp
-            liquidator { id }
-            liquidatee { id }
-            asset { symbol decimals }
-            amount
-            amountUSD
-            profitUSD
-          }
-        }`;
-        const data = await queryConfiguredChain(cfg, query);
-        return textResult(data);
-      }
 
       const filters: string[] = [];
       if (user) filters.push(`user: "${user}"`);
@@ -1112,26 +987,6 @@ server.registerTool(
       const user = optionalAddress(userAddress, "userAddress");
       const reserveIds = await reserveIdsForSymbol(chain, reserveSymbol ? requireSymbol(reserveSymbol, "reserveSymbol") : undefined);
 
-      // Fantom uses Messari schema (account/asset instead of user/reserve)
-      if (cfg.isMessari) {
-        const messariFilters: string[] = [];
-        if (user) messariFilters.push(`account: "${user}"`);
-        if (reserveSymbol) messariFilters.push(`asset_: { symbol_in: [${(await resolveReserveSymbols(chain, reserveSymbol)).map((row) => `"${row.symbol}"`).join(", ")}] }`);
-        const messariWhere = messariFilters.length > 0 ? `, where: { ${messariFilters.join(", ")} }` : "";
-        const query = `{
-          repays(first: ${first}, orderBy: timestamp, orderDirection: desc${messariWhere}) {
-            id
-            timestamp
-            account { id }
-            asset { symbol name decimals }
-            amount
-            amountUSD
-          }
-        }`;
-        const data = await queryConfiguredChain(cfg, query);
-        return textResult(data);
-      }
-
       const filters: string[] = [];
       if (user) filters.push(`user: "${user}"`);
       if (reserveIds)
@@ -1185,23 +1040,6 @@ server.registerTool(
     try {
       const cfg = CHAINS[chain];
 
-      // Fantom uses Messari schema (flashloans lowercase entity)
-      if (cfg.isMessari) {
-        const query = `{
-          flashloans(first: ${first}, orderBy: timestamp, orderDirection: desc) {
-            id
-            timestamp
-            account { id }
-            asset { symbol name decimals }
-            amount
-            amountUSD
-            feeAmount
-          }
-        }`;
-        const data = await queryConfiguredChain(cfg, query);
-        return textResult(data);
-      }
-
       const v3Fields = cfg.hasIsPaused !== false ? "\n          lpFee\n          protocolFee" : "";
       const query = `{
         flashLoans(first: ${first}, orderBy: timestamp, orderDirection: desc) {
@@ -1242,8 +1080,7 @@ server.registerTool(
         .string()
         .describe(
           "Reserve ID — from get_aave_reserves 'id' field. " +
-            "For AAVE V2/V3: concatenation of underlyingAsset + pool address (lowercase). " +
-            "For Fantom (Messari): the market 'id' field (contract address) from get_aave_reserves."
+            "For AAVE V2/V3: concatenation of underlyingAsset + pool address (lowercase)."
         ),
       first: z
         .number()
@@ -1257,30 +1094,6 @@ server.registerTool(
     try {
       const cfg = CHAINS[chain];
       const id = requireReserveId(reserveId);
-
-      // Fantom uses Messari schema — use marketDailySnapshots instead
-      // reserveId for Fantom = market contract address (id field from get_aave_reserves)
-      if (cfg.isMessari) {
-        const query = `{
-          marketDailySnapshots(
-            first: ${first},
-            orderBy: timestamp,
-            orderDirection: desc,
-            where: { market_: { id: "${id}" } }
-          ) {
-            timestamp
-            totalValueLockedUSD
-            totalBorrowBalanceUSD
-            totalDepositBalanceUSD
-            rates { side type rate }
-          }
-        }`;
-        const data = await queryConfiguredChain(cfg, query) as { marketDailySnapshots?: unknown[] };
-        if (!data.marketDailySnapshots?.length) {
-          throw new Error(`Unknown reserveId "${reserveId}" on ${chain}.`);
-        }
-        return textResult(data);
-      }
 
       const reserve = await queryConfiguredChain(cfg, `{ reserve(id: "${id}") { id } }`) as { reserve?: { id: string } | null };
       if (!reserve.reserve) throw new Error(`Unknown reserveId "${reserveId}" on ${chain}.`);
@@ -1323,7 +1136,7 @@ server.registerTool(
       "'Compare AAVE rates across chains for USDC', " +
       "'Best AAVE lending rates for DAI'. " +
       "Queries all AAVE lending deployments in parallel for the given asset, then ranks by APY. " +
-      "Excludes Fantom (incompatible Messari schema) and skips anomalous pools. " +
+      "Skips anomalous pools. " +
       "Returns a ranked table with chain, supply APY, variable borrow APY, utilization, and approx available liquidity. " +
       "Includes a _recommendation field with the best option. " +
       "For a live quote across every Aave V3 market (Core, Lido, EtherFi, Horizon, and newer chains), use compare_aave_rates — this tool reads subgraph deployments and needs GRAPH_API_KEY.",
@@ -1351,7 +1164,7 @@ server.registerTool(
   async ({ asset, side, minLiquidityUSD }) => {
     try {
       const assetUpper = asset.toUpperCase();
-      const chains = LENDING_CHAIN_NAMES.filter((n) => !CHAINS[n].isMessari);
+      const chains = LENDING_CHAIN_NAMES;
 
       const query = `{
         reserves(
@@ -1474,7 +1287,7 @@ server.registerTool(
           "supplyAPY / variableBorrowAPY are compounded (Aave UI style). Raw subgraph rates are APR in RAY. " +
           "Available liquidity is aToken supply minus debt when those fields are present. " +
           "availLiq_approxUSD: V3 chains use on-chain USD oracle (8 dec); V2 uses ETH oracle × $3,000 estimate. " +
-          "Fantom excluded (Messari schema incompatible). V2 legacy chains included.",
+          "V2 legacy chains included.",
       };
 
       const best = ranked[0];
