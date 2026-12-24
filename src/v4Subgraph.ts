@@ -1,36 +1,27 @@
-// Aave V4 subgraph tools — network-aware (Base default, Ethereum optional).
+// Aave V4 subgraph tools — network-aware (Base default, Ethereum and Avalanche optional).
 //
-// Base:     subgraph 9x1tg7KX3RXspnK7R1mahAZsM5gTmFhLrmJSbkoBsDdq
-//           (Coinbase tokenized-stocks hub; deployment QmUVNhjnrUfzYyKwkKFo3Sm8nD8hU5EzGFQSb1weWY4k94)
-// Ethereum: subgraph 2Gu5HCAnWrNk2pXidscdhNEQhrwLgMKmssuCe9JhZhAe (Core/Plus/Prime) — see v4Config.ts
+// Base:       subgraph 9x1tg7KX3RXspnK7R1mahAZsM5gTmFhLrmJSbkoBsDdq
+// Ethereum:   subgraph 2Gu5HCAnWrNk2pXidscdhNEQhrwLgMKmssuCe9JhZhAe — see v4Config.ts
+// Avalanche:  subgraph HeQQebaaFeS8vTU8aKiTYwYgzDnK2TZh9XBPXcyVkVwh
 //
 // Everything here is data the official Aave V4 API doesn't expose: liquidation
 // detail, hub asset fee accounting, config-change history, hub<->spoke daily
 // flows, risk-premium history and treasury events.
 
-import { queryChain, querySubgraphId } from "./graphClient.js";
-import { V4_ETHEREUM_TARGET } from "./v4Config.js";
+import { queryV4Network, v4Target } from "./v4Config.js";
+import { requireAddress, optionalAddress, resolveHubOrAddress, resolveSpokeOrAddress } from "./v4Resolve.js";
+import type { V4SubgraphNetwork } from "./v4Registry.js";
 
-export type V4Network = "base" | "ethereum";
+export type V4Network = V4SubgraphNetwork;
 
 export const V4_NETWORKS: Record<V4Network, { kind: "subgraph" | "deployment"; id: string; chainId: number }> = {
-  base: {
-    kind: "subgraph",
-    id: process.env.AAVE_V4_BASE_SUBGRAPH_ID || "9x1tg7KX3RXspnK7R1mahAZsM5gTmFhLrmJSbkoBsDdq",
-    chainId: 8453,
-  },
-  ethereum: {
-    kind: V4_ETHEREUM_TARGET.kind,
-    id: V4_ETHEREUM_TARGET.id,
-    chainId: 1,
-  },
+  base: v4Target("base"),
+  ethereum: v4Target("ethereum"),
+  avalanche: v4Target("avalanche"),
 };
 
 async function q<T>(network: V4Network, query: string, vars?: Record<string, unknown>): Promise<T> {
-  const n = V4_NETWORKS[network];
-  return (n.kind === "subgraph"
-    ? await querySubgraphId(n.id, query, vars)
-    : await queryChain(n.id, query, vars)) as T;
+  return (await queryV4Network(network, query, vars)) as T;
 }
 
 function source(network: V4Network) {
@@ -63,14 +54,23 @@ function since(sinceHours?: number): string {
 type Meta = { _meta?: { block?: { number: number } } };
 const META = "_meta { block { number } }";
 
+function riskPremiumNote(raw: string | null | undefined) {
+  if (raw == null) return { riskPremiumBps: null, riskPremiumPct: null };
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return { riskPremiumBps: null, riskPremiumPct: null };
+  return { riskPremiumBps: n, riskPremiumPct: n / 100 };
+}
+
 // --- 1. Recent liquidations ------------------------------------------------
 export async function getRecentLiquidations(a: {
   network: V4Network; liquidator?: string; user?: string; sinceHours?: number; limit?: number;
 }) {
+  const liquidator = optionalAddress(a.liquidator, "liquidator");
+  const user = optionalAddress(a.user, "user");
   const where: string[] = ["timestamp_gte: $since"];
-  if (a.liquidator) where.push("liquidator: $liquidator");
-  if (a.user) where.push("user: $user");
-  const query = `query Q($limit: Int!, $since: BigInt!${a.liquidator ? ", $liquidator: Bytes!" : ""}${a.user ? ", $user: String!" : ""}) {
+  if (liquidator) where.push("liquidator: $liquidator");
+  if (user) where.push("user: $user");
+  const query = `query Q($limit: Int!, $since: BigInt!${liquidator ? ", $liquidator: Bytes!" : ""}${user ? ", $user: String!" : ""}) {
     ${META}
     liquidationCalls(first: $limit, orderBy: timestamp, orderDirection: desc, where: { ${where.join(", ")} }) {
       txHash timestamp block liquidator receiveShares
@@ -85,8 +85,8 @@ export async function getRecentLiquidations(a: {
   }`;
   const d = await q<Meta & { liquidationCalls: any[] }>(a.network, query, {
     limit: Math.min(a.limit ?? 25, 200), since: since(a.sinceHours),
-    ...(a.liquidator ? { liquidator: lc(a.liquidator) } : {}),
-    ...(a.user ? { user: lc(a.user) } : {}),
+    ...(liquidator ? { liquidator } : {}),
+    ...(user ? { user } : {}),
   });
   const byLiquidator: Record<string, number> = {};
   for (const l of d.liquidationCalls) byLiquidator[l.liquidator] = (byLiquidator[l.liquidator] ?? 0) + 1;
@@ -100,17 +100,22 @@ export async function getRecentLiquidations(a: {
 
 // --- 2. Hub assets: rates + fees -------------------------------------------
 export async function getHubAssets(a: { network: V4Network; hub?: string }) {
-  const query = `query Q${a.hub ? "($hub: String!)" : ""} {
+  const hub = a.hub ? resolveHubOrAddress(a.network, a.hub) : undefined;
+  const query = `query Q${hub ? "($hub: String!)" : ""} {
     ${META}
-    hubAssets(first: 200, orderBy: assetId, where: { ${a.hub ? "hub: $hub" : ""} }) {
+    hubAssets(first: 200, orderBy: assetId, where: { ${hub ? "hub: $hub" : ""} }) {
       id assetId underlying decimals liquidityFee drawnRate drawnIndex accruedFees
       feeReceiver irStrategy reinvestmentController lastUpdatedBlock
       hub { id name }
     }
   }`;
-  const d = await q<Meta & { hubAssets: any[] }>(a.network, query, a.hub ? { hub: lc(a.hub) } : undefined);
+  const d = await q<Meta & { hubAssets: any[] }>(a.network, query, hub ? { hub: hub.address } : undefined);
+  if (hub && d.hubAssets.length === 0) {
+    throw new Error(`No hub assets found for ${hub.name} (${hub.address}) on ${a.network}.`);
+  }
   return {
     ...source(a.network), syncedBlock: d._meta?.block?.number ?? null,
+    hubFilter: hub ? { name: hub.name, address: hub.address } : null,
     assets: d.hubAssets.map((h) => ({
       hub: h.hub?.name ?? h.hub?.id, hubAddress: h.hub?.id, assetId: h.assetId, underlying: h.underlying,
       decimals: h.decimals, borrowRatePct: rayToPct(h.drawnRate), liquidityFeePct: h.liquidityFee / 100,
@@ -124,7 +129,8 @@ export async function getHubAssets(a: { network: V4Network; hub?: string }) {
 // --- 3. Config change history ----------------------------------------------
 export async function getConfigChanges(a: { network: V4Network; spoke?: string; limit?: number }) {
   const limit = Math.min(a.limit ?? 25, 200);
-  const sp = a.spoke ? lc(a.spoke) : undefined;
+  const spoke = a.spoke ? resolveSpokeOrAddress(a.network, a.spoke) : undefined;
+  const sp = spoke?.address;
   const query = `query Q($limit: Int!${sp ? ", $spoke: String!" : ""}) {
     ${META}
     hubSpokeConfigSnapshots(first: $limit, orderBy: block, orderDirection: desc${sp ? ", where: { config_: { spoke: $spoke } }" : ""}) {
@@ -146,6 +152,7 @@ export async function getConfigChanges(a: { network: V4Network; spoke?: string; 
   const d = await q<Meta & Record<string, any[]>>(a.network, query, { limit, ...(sp ? { spoke: sp } : {}) });
   return {
     ...source(a.network), syncedBlock: d._meta?.block?.number ?? null,
+    spokeFilter: spoke ? { name: spoke.displayName, address: spoke.address } : null,
     hubSpokeConfigChanges: d.hubSpokeConfigSnapshots,
     reserveConfigChanges: d.reserveConfigSnapshots,
     liquidationConfigChanges: d.spokeLiquidationConfigSnapshots,
@@ -157,25 +164,29 @@ export async function getConfigChanges(a: { network: V4Network; spoke?: string; 
 export async function getHubDailyFlows(a: { network: V4Network; underlying?: string; days?: number; includeRaw?: boolean; limit?: number }) {
   const days = Math.min(a.days ?? 30, 365);
   const fromDay = Math.floor(Date.now() / 86400000) - days;
-  const u = a.underlying ? lc(a.underlying) : undefined;
+  const u = a.underlying ? requireAddress(a.underlying, "underlying") : undefined;
   const limit = Math.min(a.limit ?? 20, 200);
   const query = `query Q($fromDay: Int!, $limit: Int!${u ? ", $u: Bytes!" : ""}) {
     ${META}
     hubAssetDailies(first: 1000, orderBy: day, orderDirection: desc, where: { day_gte: $fromDay${u ? ", hubAsset_: { underlying: $u }" : ""} }) {
       day flowCount totalAddedAmount totalRemovedAmount totalDrawnAmount totalRestoredAmount totalDeficitRay
-      hubAsset { assetId underlying decimals }
+      hubAsset { assetId underlying decimals hub { id name } }
     }
     ${a.includeRaw ? `hubSpokeFlows(first: $limit, orderBy: timestamp, orderDirection: desc${u ? ", where: { hubAsset_: { underlying: $u } }" : ""}) {
-      type amount shares drawnAmount premiumAmount timestamp txHash spoke { id } hubAsset { assetId underlying decimals }
+      type amount shares drawnAmount premiumAmount timestamp txHash spoke { id } spokeAddress hub { id name } hubAsset { assetId underlying decimals }
     }` : ""}
   }`;
   const d = await q<Meta & { hubAssetDailies: any[]; hubSpokeFlows?: any[] }>(a.network, query, { fromDay, limit, ...(u ? { u } : {}) });
+  const truncated = d.hubAssetDailies.length >= 1000;
   return {
     ...source(a.network), syncedBlock: d._meta?.block?.number ?? null,
+    truncated,
+    ...(truncated ? { truncationNote: "hubAssetDailies returned the 1000-row cap; narrow days or underlying." } : {}),
     daily: d.hubAssetDailies.map((r) => {
       const dec = r.hubAsset?.decimals;
       return {
         date: new Date(r.day * 86400000).toISOString().slice(0, 10), assetId: r.hubAsset?.assetId,
+        hub: r.hubAsset?.hub?.name ?? null, hubAddress: r.hubAsset?.hub?.id ?? null,
         underlying: r.hubAsset?.underlying, flowCount: r.flowCount,
         supplied: fmt(r.totalAddedAmount, dec), withdrawn: fmt(r.totalRemovedAmount, dec),
         borrowed: fmt(r.totalDrawnAmount, dec), repaid: fmt(r.totalRestoredAmount, dec),
@@ -188,7 +199,7 @@ export async function getHubDailyFlows(a: { network: V4Network; underlying?: str
 
 // --- 5. User risk premium + activity ---------------------------------------
 export async function getUserActivity(a: { network: V4Network; user: string; limit?: number }) {
-  const user = lc(a.user)!;
+  const user = requireAddress(a.user, "user");
   const limit = Math.min(a.limit ?? 25, 200);
   const query = `query Q($user: ID!, $u: String!, $limit: Int!) {
     ${META}
@@ -203,14 +214,21 @@ export async function getUserActivity(a: { network: V4Network; user: string; lim
     }
   }`;
   const d = await q<Meta & { user: any; userActivities: any[] }>(a.network, query, { user, u: user, limit });
+  const latest = riskPremiumNote(d.user?.latestRiskPremium ?? null);
   return {
     ...source(a.network), syncedBlock: d._meta?.block?.number ?? null, user,
     found: Boolean(d.user) || d.userActivities.length > 0,
     latestRiskPremium: d.user?.latestRiskPremium ?? null,
+    latestRiskPremiumBps: latest.riskPremiumBps,
+    latestRiskPremiumPct: latest.riskPremiumPct,
     latestRiskPremiumSpoke: d.user?.latestRiskPremiumSpoke?.id ?? null,
-    riskPremiumHistory: d.user?.riskPremiumHistory ?? [],
+    riskPremiumHistory: (d.user?.riskPremiumHistory ?? []).map((row: any) => ({
+      ...row,
+      ...riskPremiumNote(row.riskPremium),
+    })),
     liquidations: d.user?.liquidationsAsUser ?? [],
     activities: d.userActivities,
+    riskPremiumUnit: "BPS (10000 = 100%). Not ray.",
   };
 }
 
@@ -219,10 +237,10 @@ export async function getTreasuryEvents(a: { network: V4Network; sinceHours?: nu
   const limit = Math.min(a.limit ?? 25, 200);
   const query = `query Q($limit: Int!, $since: BigInt!) {
     ${META}
-    feeMints(first: $limit, orderBy: timestamp, orderDirection: desc, where: { timestamp_gte: $since }) { feeReceiver shares assets timestamp txHash hubAsset { assetId underlying decimals } }
-    sweeps(first: $limit, orderBy: timestamp, orderDirection: desc, where: { timestamp_gte: $since }) { reinvestmentController amount timestamp txHash hubAsset { assetId underlying decimals } }
-    reclaims(first: $limit, orderBy: timestamp, orderDirection: desc, where: { timestamp_gte: $since }) { reinvestmentController amount timestamp txHash hubAsset { assetId underlying decimals } }
-    deficitEliminateds(first: $limit, orderBy: timestamp, orderDirection: desc, where: { timestamp_gte: $since }) { shares deficitAmountRay timestamp txHash callerSpoke { id } coveredSpoke { id } hubAsset { assetId underlying decimals } }
+    feeMints(first: $limit, orderBy: timestamp, orderDirection: desc, where: { timestamp_gte: $since }) { feeReceiver shares assets timestamp txHash hub { id name } hubAsset { assetId underlying decimals } }
+    sweeps(first: $limit, orderBy: timestamp, orderDirection: desc, where: { timestamp_gte: $since }) { reinvestmentController amount timestamp txHash hub { id name } hubAsset { assetId underlying decimals } }
+    reclaims(first: $limit, orderBy: timestamp, orderDirection: desc, where: { timestamp_gte: $since }) { reinvestmentController amount timestamp txHash hub { id name } hubAsset { assetId underlying decimals } }
+    deficitEliminateds(first: $limit, orderBy: timestamp, orderDirection: desc, where: { timestamp_gte: $since }) { shares deficitAmountRay timestamp txHash hub { id name } callerSpoke { id } coveredSpoke { id } hubAsset { assetId underlying decimals } }
     spokeReportedDeficits(first: $limit, orderBy: timestamp, orderDirection: desc, where: { timestamp_gte: $since }) { drawnShares timestamp txHash spoke { id } user { id } reserve { reserveId assetId } }
   }`;
   const d = await q<Meta & Record<string, any[]>>(a.network, query, { limit, since: since(a.sinceHours) });

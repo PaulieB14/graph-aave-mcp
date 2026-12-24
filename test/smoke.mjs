@@ -26,7 +26,7 @@ const HAS_KEY = Boolean(process.env.GRAPH_API_KEY);
  * blocked or rate-limited on many networks. Probe once and skip rather than
  * reporting a red suite for something the code cannot control.
  */
-const RPC_TOOLS = new Set(["get_live_user_account_data", "get_live_reserve_detail", "get_v3_position_risk", "get_oracle_status"]);
+const RPC_TOOLS = new Set(["get_live_user_account_data", "get_live_reserve_detail", "get_v3_position_risk", "get_oracle_status", "simulate_health_factor"]);
 async function rpcReachable() {
   const url = process.env.ETHEREUM_RPC_URL;
   try {
@@ -160,7 +160,7 @@ const EXPECT_DATA = new Set([
 const KNOWN_BROKEN = {};
 
 const NEEDS_KEY = new Set([
-  "get_aave_reserves","get_aave_reserve","get_aave_user_position","simulate_health_factor",
+  "get_aave_reserves","get_aave_reserve","get_aave_user_position",
   "get_recent_borrows","get_recent_supplies","get_aave_liquidations","get_aave_repays",
   "get_aave_flash_loans","get_reserve_rate_history","find_best_rates","get_governance_proposals",
   "get_proposal_votes","query_aave_subgraph","get_aave_schema","get_at_risk_positions",

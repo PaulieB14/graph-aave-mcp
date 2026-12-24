@@ -109,7 +109,7 @@ Free Graph API key: [thegraph.com/studio](https://thegraph.com/studio/) (100K qu
 | Tool | Description |
 |------|-------------|
 | `get_aave_user_position` | Wallet's supplied/borrowed assets, collateral flags, e-mode |
-| `simulate_health_factor` | Simulate price changes on a user's health factor |
+| `simulate_health_factor` | Simulate price changes on a user's health factor. On V3 the current health factor is `Pool.getUserAccountData` when RPC is reachable. An unknown symbol is an error; an asset the wallet does not hold leaves the health factor unchanged and returns a warning. |
 
 ### Protocol Events
 
@@ -147,7 +147,7 @@ Free Graph API key: [thegraph.com/studio](https://thegraph.com/studio/) (100K qu
 | Ethereum | V2 | 701K |
 | Polygon | V2 | 216K |
 | Avalanche | V2 | 133K |
-| Fantom | V3 (Messari) | 13K |
+| Fantom | V3 (Messari) | 13K — currently unavailable: subgraph has no allocations |
 | Ethereum | Governance V3 | 486K |
 
 Avalanche V3 and V2 are queried by subgraph ID (`https://gateway.thegraph.com/api/subgraphs/id/…` with `GRAPH_API_KEY`), so a republish stays current. V3 is `2h9woxy8RTjHu1HJsCEnmzpPHFArU33avmUh4f71JpVn`. V2 is `EZvK18pMhwiCjxwesRLTg81fP33WnR6BnZe5Cvma3H1C`. On Avalanche V2, `totalLiquidity` and `totalDeposits` are negative for USDC.e, WAVAX, USDT.e, and DAI.e; reserve tools report TVL as available liquidity plus total debt.
@@ -275,7 +275,7 @@ Missing fields stay missing. The tool does not invent a rate when a source is do
 
 16 tools powered by `api.v4.aave.com/graphql`. **No API key needed.** (`api.aave.com/graphql` is an alias for the same schema; override either with `AAVE_V4_API_URL`.)
 
-Hub, spoke, reserve, and user reads default to **Ethereum + Base**. Pass `chainId` to narrow. `get_v4_user_summary` still aggregates every chain when `chainId` is omitted.
+Hub, spoke, reserve, and user reads default to **Ethereum + Base + Avalanche**. Pass `chainId` to narrow. Responses include `chainsCovered`. `get_v4_user_summary` still aggregates every chain when `chainId` is omitted. An unsupported `chainId` is an error.
 
 > **Note:** the V4 Omnigraph tools (next section) cover gaps the REST API doesn't expose and **require `GRAPH_API_KEY`**. The 16 tools listed below remain key-free.
 
@@ -283,8 +283,8 @@ Hub, spoke, reserve, and user reads default to **Ethereum + Base**. Pass `chainI
 
 | Tool | Description |
 |------|-------------|
-| `get_v4_hubs` | Liquidity hubs (Core, Plus, Prime) with TVL and utilization |
-| `get_v4_spokes` | Cross-chain spokes (Main, Bluechip, Kelp, Lido, Ethena, EtherFi, Forex, Gold, Lombard) |
+| `get_v4_hubs` | Liquidity hubs (Ethereum Core, Plus, Prime, Global Dollar, Sentora; Base Coinbase Stocks; Avalanche Core) with TVL and utilization |
+| `get_v4_spokes` | Spokes, including two Ethereum spokes both named Bluechip. Use the address, or `Bluechip Sentora` for `0xA37e7cdC557f3C7f745FB3F337b6439979662c46`. |
 | `get_v4_reserves` | Per-spoke reserves with supply/borrow APYs, risk params, caps |
 | `get_v4_chains` | Supported V4 chains |
 | `get_v4_asset` | Cross-hub asset summary with average APYs and price |
@@ -328,7 +328,7 @@ Hub, spoke, reserve, and user reads default to **Ethereum + Base**. Pass `chainI
 
 ## V4 Omnigraph Tools (subgraph — fills gaps the Aave API doesn't expose)
 
-5 tools powered by the `aave-v-4` subgraph ([`QmcKrCRSPrMABEfQjyPF6DqhbY7zzcEj6h5QxQmKLcHFSs`](https://thegraph.com/explorer)). **Requires `GRAPH_API_KEY`** (the same free key used by V2/V3 subgraph tools).
+5 tools powered by the Aave V4 Ethereum subgraph [`2Gu5HCAnWrNk2pXidscdhNEQhrwLgMKmssuCe9JhZhAe`](https://thegraph.com/explorer/subgraphs/2Gu5HCAnWrNk2pXidscdhNEQhrwLgMKmssuCe9JhZhAe) (current deployment `QmaUJeaN88TthufWAiCwBiUjoMrqNP9C7ugS7KGgyoq7wT`). Pass `network: "avalanche"` for [`HeQQebaaFeS8vTU8aKiTYwYgzDnK2TZh9XBPXcyVkVwh`](https://thegraph.com/explorer/subgraphs/HeQQebaaFeS8vTU8aKiTYwYgzDnK2TZh9XBPXcyVkVwh). **Requires `GRAPH_API_KEY`**. Default network stays Ethereum.
 
 These cover what `api.aave.com/graphql` structurally can't return: Hub↔Spoke flow events, per-user risk-premium trajectories, liquidation post-mortems with full premium-delta context, treasury/fee/deficit accounting, and governance-trail snapshots.
 
@@ -337,12 +337,12 @@ These cover what `api.aave.com/graphql` structurally can't return: Hub↔Spoke f
 | `get_v4_hub_flows` | Hub↔Spoke routing events (Add, Remove, Draw, Restore, RefreshPremium, ReportDeficit, TransferShares) with AaveKit-joined spoke names and asset symbols |
 | `get_v4_user_risk_trajectory` | Per-user risk-premium snapshot history — every RefreshPremium event for a user, plus the latest premium and the spoke it was set on |
 | `get_v4_liquidation_postmortem` | Full liquidation event by tx hash or user — collateral/debt amounts, liquidator, premium-share / offset-ray / restored-premium deltas |
-| `get_v4_treasury_flows` | Merged stream of FeeMint / Sweep / Reclaim / DeficitEliminated events ordered by block desc, optionally filtered by hub (Core/Plus/Prime) and time window |
+| `get_v4_treasury_flows` | Merged stream of FeeMint / Sweep / Reclaim / DeficitEliminated events ordered by block desc, optionally filtered by hub (Core/Plus/Prime/Global Dollar/Sentora) and time window |
 | `get_v4_spoke_config_history` | Spoke liquidation-config governance trail — current and historical targetHealthFactor, healthFactorForMaxBonus, liquidationBonusFactor per spoke |
 
 ## V4 Subgraph Tools — Base (Coinbase tokenized stocks) + Ethereum
 
-6 network-aware tools backed by the Aave V4 subgraph. **Default `network: "base"`** — the Coinbase Stocks hub on Base ([subgraph `9x1tg7KX3RXspnK7R1mahAZsM5gTmFhLrmJSbkoBsDdq`](https://thegraph.com/explorer/subgraphs/9x1tg7KX3RXspnK7R1mahAZsM5gTmFhLrmJSbkoBsDdq)). Pass `network: "ethereum"` for Core/Plus/Prime. **Requires `GRAPH_API_KEY`.**
+6 network-aware tools backed by the Aave V4 subgraph. **Default `network: "base"`** — the Coinbase Stocks hub on Base ([subgraph `9x1tg7KX3RXspnK7R1mahAZsM5gTmFhLrmJSbkoBsDdq`](https://thegraph.com/explorer/subgraphs/9x1tg7KX3RXspnK7R1mahAZsM5gTmFhLrmJSbkoBsDdq)). Pass `network: "ethereum"` or `network: "avalanche"`. **Requires `GRAPH_API_KEY`.**
 
 | Tool | Description |
 |------|-------------|
@@ -358,9 +358,9 @@ Example: *"Who's liquidating tokenized stocks on Aave V4 Base?"* → `get_v4_rec
 ### V4 Architecture
 
 ```
-Hubs (Core, Plus, Prime)
+Hubs (Ethereum: Core, Plus, Prime, Global Dollar, Sentora; Avalanche: Core; Base: Coinbase Stocks)
   └── Assets (WETH, USDC, GHO, cbBTC, etc.)
-       └── Spokes (Main, Bluechip, Kelp, Lido, Ethena, ...)
+       └── Spokes (Main, Bluechip, Bluechip on Sentora, Kelp, Lido, Ethena, ...)
             └── Reserves (per-spoke lending markets)
                  └── User Positions (health factor, collateral, debt)
 ```
@@ -450,6 +450,7 @@ chain". Every backend call now fails loudly instead.
 | `AAVE_V4_ETHEREUM_SUBGRAPH_ID` | V4 Ethereum / Omnigraph tools | Defaults to subgraph `2Gu5HCAnWrNk2pXidscdhNEQhrwLgMKmssuCe9JhZhAe` (queried by subgraph ID, follows republishes). |
 | `AAVE_V4_OMNIGRAPH_DEPLOYMENT_ID` | V4 Ethereum / Omnigraph tools | Optional: pin a specific deployment (IPFS hash) instead of the subgraph ID. |
 | `AAVE_V4_BASE_SUBGRAPH_ID` | V4 subgraph tools (`network: base`) | Defaults to `9x1tg7KX3RXspnK7R1mahAZsM5gTmFhLrmJSbkoBsDdq`. |
+| `AAVE_V4_AVALANCHE_SUBGRAPH_ID` | V4 subgraph tools (`network: avalanche`) | Defaults to `HeQQebaaFeS8vTU8aKiTYwYgzDnK2TZh9XBPXcyVkVwh`. |
 | `AAVE_V4_OMNIGRAPH_URL` | Omnigraph tools | Set only to bypass the gateway for a self-hosted/Studio deployment. |
 
 ## License
