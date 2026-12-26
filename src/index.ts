@@ -42,6 +42,8 @@ import {
   getV4UserActivities,
   getV4ClaimableRewards,
   getV4SwapQuote,
+  formatV4ClaimableRewards,
+  formatV4SwapQuote,
   getV4BorrowSwapQuote,
   V4_ACTIVITY_TYPES,
 } from "./aaveV4Api.js";
@@ -2347,16 +2349,26 @@ server.registerTool("get_v4_user_activities", {
 
 // Tool 30: get_v4_claimable_rewards
 server.registerTool("get_v4_claimable_rewards", {
-  description: "Get a user's claimable Merkl and points rewards on Aave V4. No API key needed.",
+  description: "Get a user's claimable Merkl rewards on Aave V4: token amounts, USD values, claim chain, and campaign window. Points programs are reserve APY/multiplier campaigns, not claimable balances on this query. No API key needed.",
   inputSchema: {
     userAddress: z.string().describe("EVM wallet address (0x...)"),
     chainId: z.number().default(1).describe("Chain ID"),
   },
-}, async ({ userAddress, chainId }) => { try { return textResult({ source: "aave-v4-api", data: await getV4ClaimableRewards(userAddress, chainId) }); } catch (e) { return errorResult(e); } });
+}, async ({ userAddress, chainId }) => {
+  try {
+    requireAddress(userAddress, "userAddress");
+    await assertSupportedV4ChainId(chainId);
+    return textResult({
+      source: "aave-v4-api",
+      chainsCovered: [chainId],
+      data: formatV4ClaimableRewards(await getV4ClaimableRewards(userAddress, chainId)),
+    });
+  } catch (e) { return errorResult(e); }
+});
 
 // Tool 31: get_v4_swap_quote
 server.registerTool("get_v4_swap_quote", {
-  description: "Get a read-only swap price quote from Aave V4 (powered by CoW Protocol with MEV protection). Returns pricing, fees, and slippage. No API key needed.",
+  description: "Get a read-only swap price quote from Aave V4 (powered by CoW Protocol with MEV protection). Returns sell/buy amounts, USD values, rate, fees, and slippage. Does not prepare, sign, or submit an order — quote ids and approvals are not requested. No API key needed.",
   inputSchema: {
     sellTokenAddress: z.string().describe("Token to sell (ERC-20 address)"),
     buyTokenAddress: z.string().describe("Token to buy (ERC-20 address)"),
@@ -2366,9 +2378,19 @@ server.registerTool("get_v4_swap_quote", {
   },
 }, async ({ sellTokenAddress, buyTokenAddress, sellAmount, userAddress, chainId }) => {
   try {
-    return textResult({ source: "aave-v4-api", data: await getV4SwapQuote(
+    requireAddress(sellTokenAddress, "sellTokenAddress");
+    requireAddress(buyTokenAddress, "buyTokenAddress");
+    requireAddress(userAddress, "userAddress");
+    await assertSupportedV4ChainId(chainId);
+    const quote = formatV4SwapQuote(await getV4SwapQuote(
       { chainId, address: sellTokenAddress }, { chainId, address: buyTokenAddress }, sellAmount, userAddress
-    ) });
+    ));
+    return textResult({
+      source: "aave-v4-api",
+      quoteOnly: true,
+      orderPreparation: "omitted",
+      data: quote,
+    });
   } catch (e) { return errorResult(e); }
 });
 
