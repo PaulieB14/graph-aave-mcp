@@ -301,8 +301,8 @@ Hub, spoke, reserve, and user reads default to **Ethereum + Base + Avalanche**. 
 | `get_v4_user_borrows` | Borrow positions with debt breakdown |
 | `get_v4_user_balances` | Cross-chain token holdings with best APYs per token |
 | `get_v4_user_activities` | Transaction history. `types` is optional and defaults to every activity, including `BORROW_SWAP` |
-| `get_v4_claimable_rewards` | Claimable Merkl and points rewards |
-| `get_v4_swap_quote` | Read-only swap pricing via CoW Protocol (MEV-protected) |
+| `get_v4_claimable_rewards` | Claimable Merkl rewards: token amounts, USD values, claim chain, and campaign window |
+| `get_v4_swap_quote` | Read-only swap pricing via CoW Protocol (MEV-protected): amounts, USD values, rate, fees, and slippage |
 
 ## Loan swaps (Aave V4 borrow swaps)
 

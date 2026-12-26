@@ -545,17 +545,58 @@ export async function getV4BorrowSwapQuote(input: {
   );
 }
 
+const SWAP_QUOTE_FIELDS = `
+  accuracy
+  suggestedSlippage { value normalized }
+  selectedSlippage { value normalized }
+  sell { ${QUOTE_AMOUNT} }
+  buy { ${QUOTE_AMOUNT} }
+  finalSell { ${QUOTE_AMOUNT} }
+  finalBuy { ${QUOTE_AMOUNT} }
+  costs {
+    networkCosts { ${QUOTE_AMOUNT} }
+    partnerFee { ${QUOTE_AMOUNT} }
+    flashloanFee { ${QUOTE_AMOUNT} }
+    providerFee { ${QUOTE_AMOUNT} }
+  }
+`;
+
+const CLAIMABLE_REWARD_FIELDS = `
+  __typename
+  ... on UserMerklClaimableReward {
+    id
+    claimChainId
+    startDate
+    endDate
+    claimUntil
+    claimable {
+      amount { value decimals onChainValue }
+      exchange(currency: USD) { value name symbol }
+      exchangeRate(currency: USD) { value }
+      token {
+        address
+        isWrappedNativeToken
+        chain { name chainId }
+        info { name symbol decimals }
+      }
+    }
+  }
+`;
+
 // ---------------------------------------------------------------------------
 // Claimable rewards
+// UserClaimableReward is a union. As of the live V4 schema the only member is
+// UserMerklClaimableReward. The request must supply chainIds (chainId is also
+// accepted by the API, but the published input type lists chainIds).
 // ---------------------------------------------------------------------------
 export async function getV4ClaimableRewards(user: string, chainId: number = 1): Promise<unknown> {
   return gql(
     `query ($request: UserClaimableRewardsRequest!) {
       userClaimableRewards(request: $request) {
-        __typename
+        ${CLAIMABLE_REWARD_FIELDS}
       }
     }`,
-    { request: { user, chainId } }
+    { request: { user, chainIds: [chainId] } }
   );
 }
 
@@ -564,6 +605,9 @@ export async function getV4ClaimableRewards(user: string, chainId: number = 1): 
 // MarketOrderTokenSwapQuoteInput requires:
 //   accuracy, chainId, buy (TokenInput), sell (TokenInput),
 //   amount (BigDecimal as string), kind, user
+// TokenSwapQuoteResult is a union of intent/transaction quotes plus errors.
+// The selection omits quoteId, orderQuoteId, and approvals so the payload
+// cannot be submitted as an order.
 // ---------------------------------------------------------------------------
 export async function getV4SwapQuote(
   sellToken: { chainId: number; address: string },
@@ -575,6 +619,12 @@ export async function getV4SwapQuote(
     `query ($request: TokenSwapQuoteRequest!) {
       tokenSwapQuote(request: $request) {
         __typename
+        ... on SwapByIntent { quote { ${SWAP_QUOTE_FIELDS} } }
+        ... on SwapByIntentWithApprovalRequired { quote { ${SWAP_QUOTE_FIELDS} } }
+        ... on SwapByTransaction { quote { ${SWAP_QUOTE_FIELDS} } }
+        ... on SwapByTransactionWithApprovalRequired { quote { ${SWAP_QUOTE_FIELDS} } }
+        ... on InsufficientLiquidityError { reason }
+        ... on AmountTooSmallError { reason }
       }
     }`,
     {
@@ -593,4 +643,197 @@ export async function getV4SwapQuote(
       },
     }
   );
+}
+
+type JsonRecord = Record<string, unknown>;
+
+function asRecord(value: unknown): JsonRecord | null {
+  return value != null && typeof value === "object" && !Array.isArray(value)
+    ? (value as JsonRecord)
+    : null;
+}
+
+function asString(value: unknown): string | null {
+  if (typeof value === "string" && value.length > 0) return value;
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  return null;
+}
+
+function asNumber(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim() !== "" && Number.isFinite(Number(value))) {
+    return Number(value);
+  }
+  return null;
+}
+
+export type V4TokenAmount = {
+  kind: string | null;
+  amount: string | null;
+  decimals: number | null;
+  symbol: string | null;
+  name: string | null;
+  address: string | null;
+  chainId: number | null;
+  usd: string | null;
+};
+
+export type V4ClaimableReward = {
+  kind: string | null;
+  id: string | null;
+  claimChainId: number | null;
+  startDate: string | null;
+  endDate: string | null;
+  claimUntil: string | null;
+  amount: string | null;
+  amountUsd: string | null;
+  token: {
+    address: string | null;
+    symbol: string | null;
+    name: string | null;
+    decimals: number | null;
+    chainId: number | null;
+    chainName: string | null;
+  } | null;
+};
+
+export type V4ClaimableRewardsView = {
+  count: number;
+  totalUsd: number | null;
+  rewards: V4ClaimableReward[];
+};
+
+export type V4SwapQuoteView = {
+  status: string | null;
+  quoteAvailable: boolean;
+  approvalRequired: boolean;
+  reason: string | null;
+  accuracy: string | null;
+  suggestedSlippage: { value: string | null; normalized: string | null } | null;
+  selectedSlippage: { value: string | null; normalized: string | null } | null;
+  sell: V4TokenAmount | null;
+  buy: V4TokenAmount | null;
+  finalSell: V4TokenAmount | null;
+  finalBuy: V4TokenAmount | null;
+  rate: string | null;
+  costs: {
+    networkCosts: V4TokenAmount | null;
+    partnerFee: V4TokenAmount | null;
+    flashloanFee: V4TokenAmount | null;
+    providerFee: V4TokenAmount | null;
+  } | null;
+};
+
+function formatPercent(value: unknown): { value: string | null; normalized: string | null } | null {
+  const rec = asRecord(value);
+  if (!rec) return null;
+  return { value: asString(rec.value), normalized: asString(rec.normalized) };
+}
+
+export function formatV4TokenAmount(value: unknown): V4TokenAmount | null {
+  const rec = asRecord(value);
+  if (!rec) return null;
+  const amount = asRecord(rec.amount);
+  const token = asRecord(rec.token);
+  const info = asRecord(token?.info);
+  const chain = asRecord(token?.chain);
+  const exchange = asRecord(rec.exchange);
+  return {
+    kind: asString(rec.__typename),
+    amount: asString(amount?.value) ?? asString(rec.amount),
+    decimals: asNumber(amount?.decimals) ?? asNumber(info?.decimals),
+    symbol: asString(info?.symbol) ?? asString(token?.symbol),
+    name: asString(info?.name),
+    address: asString(token?.address),
+    chainId: asNumber(chain?.chainId),
+    usd: asString(exchange?.value),
+  };
+}
+
+export function formatV4ClaimableRewards(data: unknown): V4ClaimableRewardsView {
+  const root = asRecord(data);
+  const rows = Array.isArray(data)
+    ? data
+    : Array.isArray(root?.userClaimableRewards)
+      ? root.userClaimableRewards
+      : [];
+  const rewards: V4ClaimableReward[] = rows.map((row) => {
+    const rec = asRecord(row) ?? {};
+    const claimable = asRecord(rec.claimable);
+    const amount = asRecord(claimable?.amount);
+    const token = asRecord(claimable?.token);
+    const info = asRecord(token?.info);
+    const chain = asRecord(token?.chain);
+    const exchange = asRecord(claimable?.exchange);
+    const hasToken = Boolean(token);
+    return {
+      kind: asString(rec.__typename),
+      id: asString(rec.id),
+      claimChainId: asNumber(rec.claimChainId) ?? asNumber(chain?.chainId),
+      startDate: asString(rec.startDate),
+      endDate: asString(rec.endDate),
+      claimUntil: asString(rec.claimUntil),
+      amount: asString(amount?.value),
+      amountUsd: asString(exchange?.value),
+      token: hasToken
+        ? {
+            address: asString(token?.address),
+            symbol: asString(info?.symbol),
+            name: asString(info?.name),
+            decimals: asNumber(info?.decimals) ?? asNumber(amount?.decimals),
+            chainId: asNumber(chain?.chainId),
+            chainName: asString(chain?.name),
+          }
+        : null,
+    };
+  });
+  const usdValues = rewards
+    .map((reward) => asNumber(reward.amountUsd))
+    .filter((value): value is number => value != null);
+  return {
+    count: rewards.length,
+    totalUsd: usdValues.length > 0 ? Number(usdValues.reduce((sum, value) => sum + value, 0).toFixed(6)) : (rewards.length === 0 ? 0 : null),
+    rewards,
+  };
+}
+
+function quoteRate(sell: V4TokenAmount | null, buy: V4TokenAmount | null): string | null {
+  const sellAmount = asNumber(sell?.amount);
+  const buyAmount = asNumber(buy?.amount);
+  if (sellAmount == null || buyAmount == null || sellAmount === 0) return null;
+  return (buyAmount / sellAmount).toPrecision(8);
+}
+
+export function formatV4SwapQuote(data: unknown): V4SwapQuoteView {
+  const root = asRecord(data);
+  const quoteResult = asRecord(root?.tokenSwapQuote) ?? root;
+  const status = asString(quoteResult?.__typename);
+  const quote = asRecord(quoteResult?.quote);
+  const sell = formatV4TokenAmount(quote?.sell);
+  const buy = formatV4TokenAmount(quote?.buy);
+  const costs = asRecord(quote?.costs);
+  const approvalRequired = Boolean(status && status.includes("ApprovalRequired"));
+  const quoteAvailable = Boolean(quote);
+  return {
+    status,
+    quoteAvailable,
+    approvalRequired,
+    reason: asString(quoteResult?.reason),
+    accuracy: asString(quote?.accuracy),
+    suggestedSlippage: formatPercent(quote?.suggestedSlippage),
+    selectedSlippage: formatPercent(quote?.selectedSlippage),
+    sell,
+    buy,
+    finalSell: formatV4TokenAmount(quote?.finalSell),
+    finalBuy: formatV4TokenAmount(quote?.finalBuy),
+    rate: quoteRate(sell, buy),
+    costs: costs
+      ? {
+          networkCosts: formatV4TokenAmount(costs.networkCosts),
+          partnerFee: formatV4TokenAmount(costs.partnerFee),
+          flashloanFee: formatV4TokenAmount(costs.flashloanFee),
+          providerFee: formatV4TokenAmount(costs.providerFee),
+        }
+      : null,
+  };
 }

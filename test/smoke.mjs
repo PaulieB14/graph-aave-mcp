@@ -46,6 +46,7 @@ const HAS_RPC = await rpcReachable();
 const CHAIN = "ethereum";
 const RISK_CHAIN = "risk-ethereum";
 const WHALE = "0xfff9b09d83f5ecaab3d75fd7fc846cc9b419d26e";
+const REWARDS_USER = "0x4604FcA1451Fb16BD86B10835D569E9e70c4327D";
 const USDC = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
 const WETH = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
 
@@ -106,8 +107,8 @@ const ARGS = {
   get_v4_user_borrows: { userAddress: WHALE },
   get_v4_user_balances: { userAddress: WHALE },
   get_v4_user_activities: { userAddress: WHALE, types: ["SUPPLY", "BORROW"], pageSize: "TEN" },
-  get_v4_claimable_rewards: { userAddress: WHALE },
-  get_v4_swap_quote: { sellTokenAddress: USDC, buyTokenAddress: WETH, sellAmount: "1000000", userAddress: WHALE },
+  get_v4_claimable_rewards: { userAddress: REWARDS_USER, chainId: 1 },
+  get_v4_swap_quote: { sellTokenAddress: USDC, buyTokenAddress: WETH, sellAmount: "100", userAddress: WHALE },
   get_v4_loan_swaps: { limit: 5, windowHours: 24 * 30 },
   get_v4_loan_swap_stats: { windowHours: 24 * 30 },
   get_v4_borrow_swap_quote: {
@@ -153,7 +154,23 @@ const EXPECT_DATA = new Set([
   "get_v4_recent_liquidations", "get_v4_hub_assets", "get_v4_config_changes", "get_v4_hub_daily_flows",
   "get_v4_loan_swaps", "get_v4_loan_swap_stats", "get_oracle_status",
   "compare_aave_rates", "where_is_cheaper", "draft_defisaver_recipe",
+  "get_v4_claimable_rewards", "get_v4_swap_quote",
 ]);
+
+/** Tools whose success payload used to be a GraphQL `__typename` stub. */
+const REQUIRE_FIELDS = {
+  get_v4_claimable_rewards: (parsed) => {
+    const rewards = parsed?.data?.rewards;
+    return Array.isArray(rewards) && rewards.length > 0
+      && rewards.every((row) => row?.amount && row?.token?.symbol && row?.amountUsd);
+  },
+  get_v4_swap_quote: (parsed) => {
+    const quote = parsed?.data;
+    return Boolean(quote?.quoteAvailable && quote?.sell?.amount && quote?.buy?.amount
+      && quote?.sell?.symbol && quote?.buy?.symbol && quote?.finalBuy?.amount
+      && quote?.suggestedSlippage?.normalized && quote?.costs?.partnerFee?.amount);
+  },
+};
 
 /** Tools that cannot pass right now, with the reason. Keeps the run green
  *  while staying honest — remove an entry the moment its backend is fixed. */
@@ -242,7 +259,9 @@ for (const t of tools) {
       ? Object.values(parsed.data).filter(Array.isArray) : [];
     const all = [...arrays, ...nested];
     const allEmpty = all.length > 0 && all.every((a) => a.length === 0);
-    if (!allEmpty) verdict = "OK";
+    const required = REQUIRE_FIELDS[name];
+    if (required && !required(parsed)) verdict = "STUB";
+    else if (!allEmpty) verdict = "OK";
     else verdict = EXPECT_DATA.has(name) ? "EMPTY" : "OK_EMPTY";
   }
 
