@@ -79,10 +79,56 @@ test("formatV4ClaimableRewards keeps amounts, tokens, and USD totals", () => {
   });
   assert.equal(formatted.count, 1);
   assert.equal(formatted.totalUsd, 1.1658);
+  assert.equal(formatted.activeTotalUsd, 1.1658);
+  assert.equal(formatted.expiredTotalUsd, 0);
   assert.equal(formatted.rewards[0].amount, "1.165997");
   assert.equal(formatted.rewards[0].amountUsd, "1.1658");
   assert.equal(formatted.rewards[0].token.symbol, "USDC");
   assert.equal(formatted.rewards[0].claimChainId, 1);
+  assert.equal(formatted.rewards[0].expired, false);
+  assert.equal(formatted.rewards[0].claimableNow, true);
+});
+
+test("formatV4ClaimableRewards excludes expired Merkl rewards from totalUsd", () => {
+  const formatted = api.formatV4ClaimableRewards({
+    userClaimableRewards: [
+      {
+        __typename: "UserMerklClaimableReward",
+        id: "active",
+        claimChainId: 1,
+        startDate: "2026-12-17T14:00:00Z",
+        endDate: "2026-12-31T14:00:00Z",
+        claimUntil: "2026-12-31T14:00:00Z",
+        claimable: {
+          amount: { value: "1.165997", decimals: 6 },
+          exchange: { value: "1.1658", symbol: "$" },
+          token: { info: { name: "USD Coin", symbol: "USDC", decimals: 6 } },
+        },
+      },
+      {
+        __typename: "UserMerklClaimableReward",
+        id: "expired",
+        claimChainId: 1,
+        startDate: "2026-11-12T14:00:00Z",
+        endDate: "2026-11-19T14:00:00Z",
+        claimUntil: "2026-11-19T14:00:00Z",
+        claimable: {
+          amount: { value: "2.196304", decimals: 6 },
+          exchange: { value: "2.1958", symbol: "$" },
+          token: { info: { name: "USD Coin", symbol: "USDC", decimals: 6 } },
+        },
+      },
+    ],
+  }, new Date("2026-12-27T17:00:00Z"));
+  assert.equal(formatted.count, 2);
+  assert.equal(formatted.activeCount, 1);
+  assert.equal(formatted.expiredCount, 1);
+  assert.equal(formatted.rewards[0].expired, false);
+  assert.equal(formatted.rewards[1].expired, true);
+  assert.equal(formatted.rewards[1].claimableNow, false);
+  assert.equal(formatted.activeTotalUsd, 1.1658);
+  assert.equal(formatted.expiredTotalUsd, 2.1958);
+  assert.equal(formatted.totalUsd, 1.1658);
 });
 
 test("formatV4ClaimableRewards does not treat a typename-only stub as a reward amount", () => {
@@ -92,6 +138,7 @@ test("formatV4ClaimableRewards does not treat a typename-only stub as a reward a
   assert.equal(formatted.count, 1);
   assert.equal(formatted.rewards[0].amount, null);
   assert.equal(formatted.rewards[0].token, null);
+  assert.equal(formatted.rewards[0].expired, false);
 });
 
 test("formatV4SwapQuote flattens sell/buy amounts, rate, fees, and slippage", () => {

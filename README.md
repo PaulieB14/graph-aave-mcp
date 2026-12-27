@@ -17,7 +17,10 @@ Covers lending markets, user positions, health factors, **cross-chain liquidatio
 
 ## What's new
 
-- `where_is_cheaper` compares an Aave V3 Ethereum position with Spark, Compound v3, Morpho, Fluid, Liquity V2, Maker, Sky, and Aave V4, and only recommends a move the destination can actually hold
+- `where_is_cheaper` compares an Aave V3 Ethereum position with Spark, Compound v3, Morpho, Fluid, Liquity V2, Maker, Sky, and Aave V4, and only recommends a move the destination can actually hold. Collateral and debt USD values are repriced from the live Aave V3 oracle so a stale subgraph cbBTC print cannot understate LTV
+- `get_governance_proposals` decodes Governance V3 states as Null=0, Created=1, Active=2, Queued=3, Executed=4, Failed=5, Cancelled=6, Expired=7
+- `get_at_risk_positions` defaults to `minDebtUsd=1000` so dust accounts do not bury real liquidation risk; pass `0` to include dust
+- `get_v4_claimable_rewards` flags Merkl rewards whose `claimUntil` is in the past and counts only still-claimable USD in `totalUsd`
 - `compare_aave_rates` reads live borrow and supply APYs from the public Aave V3 API across every mainnet market (Core, Lido, EtherFi, Horizon, Base, and the rest)
 - `get_v3_position_risk` rejects a malformed address before any RPC call, reports an empty wallet as no open position, and drops supply-cap noise on dust, frozen reserves, and broken caps
 - `get_v3_position_risk` prices a V3 position from AaveOracle (Pool, PoolDataProvider, Oracle) so a stale subgraph price cannot inflate the health factor
@@ -125,7 +128,7 @@ Free Graph API key: [thegraph.com/studio](https://thegraph.com/studio/) (100K qu
 
 | Tool | Description |
 |------|-------------|
-| `get_governance_proposals` | Proposals with titles, states, vote counts |
+| `get_governance_proposals` | Proposals with titles, vote counts, and Governance V3 `stateName` (Executed=4, Failed=5) |
 | `get_proposal_votes` | Per-voter breakdown by voting power |
 
 ### Advanced
@@ -165,7 +168,7 @@ Each chain is queried by permanent subgraph ID (`https://gateway.thegraph.com/ap
 
 | Tool | Description |
 |------|-------------|
-| `get_at_risk_positions` | Positions at risk of liquidation — filter by risk level, sorted by risk score |
+| `get_at_risk_positions` | Positions at risk of liquidation — filter by risk level, sorted by risk score. Default `minDebtUsd` is 1000; pass `0` to include dust. The response reports the applied filter. |
 | `get_user_risk_profile` | Full risk profile for a wallet — all positions with health factors and risk scores |
 | `get_protocol_risk_stats` | Aggregate stats: total positions, danger/warning/critical counts |
 | `get_cross_chain_risk_summary` | Risk overview across all 5 chains in one call |
@@ -255,7 +258,7 @@ A suggestion looks like: "Compound v3 borrows USDC against WETH and cbBTC 1.14% 
 
 | Protocol | What is compared | Source | Gap |
 |----------|------------------|--------|-----|
-| Aave V3 | Position, Core rates, Lido / EtherFi / Horizon | Aave V3 Ethereum subgraph (`QmX2VfvEspbShTdcjefWeG3CKBVXKWm9naxH6TVhqPb9qY`) when `GRAPH_API_KEY` is set. Otherwise the public [Aave V3 API](https://api.v3.aave.com/graphql). Max LTV and liquidation threshold from each market's `AaveProtocolDataProvider`. | Other chains are not queried. |
+| Aave V3 | Position, Core rates, Lido / EtherFi / Horizon | Aave V3 Ethereum subgraph (`QmX2VfvEspbShTdcjefWeG3CKBVXKWm9naxH6TVhqPb9qY`) when `GRAPH_API_KEY` is set. Otherwise the public [Aave V3 API](https://api.v3.aave.com/graphql). USD notionals are then repriced from the live Aave V3 oracle. Max LTV and liquidation threshold from each market's `AaveProtocolDataProvider`. | Other chains are not queried. |
 | Aave V4 | Ethereum spoke borrow and supply APY | [Aave V4 API](https://api.v4.aave.com/graphql) | The payload has no max LTV or liquidation threshold, so a V4 move is not recommended. |
 | Spark | SparkLend Ethereum borrow, collateral factors, liquidity | Spark `ProtocolDataProvider` `0xFc21d6d146E6086B8359705C8b28512a983db0cb` via Ethereum RPC | Subgraph `GbKdmBe4ycCYCQLQSjqGg6UHYoYfbyJyq5WrG35pv1si` was last published years ago and had no gateway queries in 30 days, so it is not used. |
 | Compound v3 | USDC, WETH, USDT, and wstETH Comet markets | Comet `getBorrowRate` / `getAssetInfo` via Ethereum RPC | Same for subgraph `AwoxEZbiWLvv6e3QdvdMZw4WDURdGbvPfHmZRc8Dpfz9`. Collateral supply caps are not compared. Collateral does not earn the base-asset supply rate. |
@@ -301,7 +304,7 @@ Hub, spoke, reserve, and user reads default to **Ethereum + Base + Avalanche**. 
 | `get_v4_user_borrows` | Borrow positions with debt breakdown |
 | `get_v4_user_balances` | Cross-chain token holdings with best APYs per token |
 | `get_v4_user_activities` | Transaction history. `types` is optional and defaults to every activity, including `BORROW_SWAP` |
-| `get_v4_claimable_rewards` | Claimable Merkl rewards: token amounts, USD values, claim chain, and campaign window |
+| `get_v4_claimable_rewards` | Claimable Merkl rewards: token amounts, USD values, claim chain, campaign window, and expired vs still-claimable totals |
 | `get_v4_swap_quote` | Read-only swap pricing via CoW Protocol (MEV-protected): amounts, USD values, rate, fees, and slippage |
 
 ## Loan swaps (Aave V4 borrow swaps)

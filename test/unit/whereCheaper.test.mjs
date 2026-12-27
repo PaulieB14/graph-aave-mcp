@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { comparePosition } from "../../build/whereCheaper/compare.js";
-import { oracleToUsd } from "../../build/whereCheaper/sources.js";
+import { applyLiveOraclePrices, oracleToUsd } from "../../build/whereCheaper/sources.js";
 import { whereIsCheaper } from "../../build/whereCheaper/index.js";
 
 function position(overrides = {}) {
@@ -180,6 +180,60 @@ test("a market with no risk parameters is blocked instead of treated as safe", (
   assert.equal(result.suggestion, null);
   assert.match(result.blocked[0].reason, /max LTV or liquidation threshold unavailable/);
   assert.match(result.blocked[0].reason, /no max LTV/);
+});
+
+test("live oracle prices replace a stale cbBTC subgraph snapshot before LTV is compared", () => {
+  const stale = position({
+    collateralUsd: 103876,
+    debtUsd: 18000,
+    collateral: [
+      {
+        symbol: "cbBTC",
+        amount: 1,
+        amountUsd: 103876,
+        apyPct: 0,
+        maxLtv: 0.73,
+        liquidationThreshold: 0.78,
+        collateralEnabled: true,
+      },
+    ],
+    debt: [
+      {
+        symbol: "USDT",
+        amount: 18000,
+        amountUsd: 18000,
+        apyPct: 5,
+        maxLtv: null,
+        liquidationThreshold: null,
+        collateralEnabled: false,
+      },
+    ],
+  });
+  const staleLtv = stale.debtUsd / stale.collateralUsd;
+  assert.ok(staleLtv < 0.18);
+
+  const live = applyLiveOraclePrices(stale, new Map([
+    ["CBBTC", 49995],
+    ["USDT", 1],
+  ]));
+  assert.equal(live.collateral[0].amountUsd, 49995);
+  assert.equal(live.collateralUsd, 49995);
+  assert.equal(live.debtUsd, 18000);
+  const liveLtv = live.debtUsd / live.collateralUsd;
+  assert.ok(liveLtv > 0.35 && liveLtv < 0.37);
+
+  const morpho = quote({
+    id: "morpho-cbbtc-usdt",
+    protocol: "Morpho Blue",
+    market: "cbBTC/USDT",
+    debtSymbol: "USDT",
+    collateral: [{ symbol: "cbBTC", maxLtv: 0.86, liquidationThreshold: 0.86, supplyApyPct: 0 }],
+    borrowApyPct: 3,
+  });
+  const staleFit = comparePosition(stale, [morpho]);
+  const liveFit = comparePosition(live, [morpho]);
+  assert.ok((staleFit.suggestions[0]?.healthFactor ?? 0) > (liveFit.suggestions[0]?.healthFactor ?? 0));
+  assert.ok((liveFit.suggestions[0]?.ltv ?? 0) > 0.35);
 });
 
 test("an unimplemented chain returns the gap and no rates", async () => {
