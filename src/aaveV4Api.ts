@@ -685,6 +685,8 @@ export type V4ClaimableReward = {
   startDate: string | null;
   endDate: string | null;
   claimUntil: string | null;
+  expired: boolean;
+  claimableNow: boolean;
   amount: string | null;
   amountUsd: string | null;
   token: {
@@ -699,9 +701,26 @@ export type V4ClaimableReward = {
 
 export type V4ClaimableRewardsView = {
   count: number;
+  activeCount: number;
+  expiredCount: number;
+  /** USD still inside the claim window. Same figure as activeTotalUsd. */
   totalUsd: number | null;
+  activeTotalUsd: number | null;
+  expiredTotalUsd: number | null;
   rewards: V4ClaimableReward[];
 };
+
+function claimUntilMs(claimUntil: string | null): number | null {
+  if (!claimUntil) return null;
+  const ms = Date.parse(claimUntil);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function sumUsd(values: Array<number | null>): number | null {
+  const present = values.filter((value): value is number => value != null);
+  if (present.length === 0) return values.length === 0 ? 0 : null;
+  return Number(present.reduce((sum, value) => sum + value, 0).toFixed(6));
+}
 
 export type V4SwapQuoteView = {
   status: string | null;
@@ -750,13 +769,14 @@ export function formatV4TokenAmount(value: unknown): V4TokenAmount | null {
   };
 }
 
-export function formatV4ClaimableRewards(data: unknown): V4ClaimableRewardsView {
+export function formatV4ClaimableRewards(data: unknown, now: Date = new Date()): V4ClaimableRewardsView {
   const root = asRecord(data);
   const rows = Array.isArray(data)
     ? data
     : Array.isArray(root?.userClaimableRewards)
       ? root.userClaimableRewards
       : [];
+  const nowMs = now.getTime();
   const rewards: V4ClaimableReward[] = rows.map((row) => {
     const rec = asRecord(row) ?? {};
     const claimable = asRecord(rec.claimable);
@@ -766,13 +786,18 @@ export function formatV4ClaimableRewards(data: unknown): V4ClaimableRewardsView 
     const chain = asRecord(token?.chain);
     const exchange = asRecord(claimable?.exchange);
     const hasToken = Boolean(token);
+    const claimUntil = asString(rec.claimUntil);
+    const untilMs = claimUntilMs(claimUntil);
+    const expired = untilMs != null && untilMs < nowMs;
     return {
       kind: asString(rec.__typename),
       id: asString(rec.id),
       claimChainId: asNumber(rec.claimChainId) ?? asNumber(chain?.chainId),
       startDate: asString(rec.startDate),
       endDate: asString(rec.endDate),
-      claimUntil: asString(rec.claimUntil),
+      claimUntil,
+      expired,
+      claimableNow: !expired,
       amount: asString(amount?.value),
       amountUsd: asString(exchange?.value),
       token: hasToken
@@ -787,12 +812,17 @@ export function formatV4ClaimableRewards(data: unknown): V4ClaimableRewardsView 
         : null,
     };
   });
-  const usdValues = rewards
-    .map((reward) => asNumber(reward.amountUsd))
-    .filter((value): value is number => value != null);
+  const active = rewards.filter((reward) => reward.claimableNow);
+  const expired = rewards.filter((reward) => reward.expired);
+  const activeTotalUsd = rewards.length === 0 ? 0 : sumUsd(active.map((reward) => asNumber(reward.amountUsd)));
+  const expiredTotalUsd = rewards.length === 0 ? 0 : sumUsd(expired.map((reward) => asNumber(reward.amountUsd)));
   return {
     count: rewards.length,
-    totalUsd: usdValues.length > 0 ? Number(usdValues.reduce((sum, value) => sum + value, 0).toFixed(6)) : (rewards.length === 0 ? 0 : null),
+    activeCount: active.length,
+    expiredCount: expired.length,
+    totalUsd: activeTotalUsd,
+    activeTotalUsd,
+    expiredTotalUsd: expired.length === 0 ? 0 : expiredTotalUsd,
     rewards,
   };
 }

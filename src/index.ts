@@ -14,6 +14,7 @@ import {
   sortByReportedTvl,
 } from "./reserveAnnotate.js";
 import { CHAINS, CHAIN_NAMES, LENDING_CHAIN_NAMES, queryConfiguredChain } from "./subgraphs.js";
+import { annotateGovernanceProposals, resolveGovernanceStateFilter } from "./governance.js";
 import {
   LIQUIDATION_RISK_CHAINS,
   RISK_CHAIN_NAMES,
@@ -1332,8 +1333,9 @@ server.registerTool(
       "'What is the status of AAVE proposal #X?', 'Show me governance voting activity'. " +
       "Queries the AAVE Governance V3 subgraph on Ethereum. " +
       "Returns: proposal ID, creator, access level (1=short executor/2=long executor), " +
-      "current state, voting duration (seconds), for/against votes, title, and payload info. " +
-      "Proposal states: Created=0, Active=1, Queued=2, Executed=3, Failed=4, Cancelled=5, Expired=6.",
+      "current state integer, stateName, voting duration (seconds), for/against votes, title, and payload info. " +
+      "Governance V3 states match IGovernanceCore: Null=0, Created=1, Active=2, Queued=3, " +
+      "Executed=4, Failed=5, Cancelled=6, Expired=7. Filter by that integer or by the state name.",
     inputSchema: {
       first: z
         .number()
@@ -1342,18 +1344,19 @@ server.registerTool(
         .default(10)
         .describe("Number of proposals to return (1–50, default 10)"),
       state: z
-        .number()
+        .union([z.number(), z.string()])
         .optional()
         .describe(
-          "Optional: filter by state number. " +
-            "0=Created, 1=Active, 2=Queued, 3=Executed, 4=Failed, 5=Cancelled, 6=Expired"
+          "Optional: filter by Governance V3 state. Integer or name. " +
+            "0=Null, 1=Created, 2=Active, 3=Queued, 4=Executed, 5=Failed, 6=Cancelled, 7=Expired"
         ),
     },
   },
   async ({ first, state }) => {
     try {
       const cfg = CHAINS["governance"];
-      const where = state !== undefined ? `, where: { state: ${state} }` : "";
+      const stateFilter = resolveGovernanceStateFilter(state);
+      const where = stateFilter !== undefined ? `, where: { state: ${stateFilter} }` : "";
       const query = `{
         proposals(first: ${first}, orderBy: proposalId, orderDirection: desc${where}) {
           proposalId
@@ -1375,7 +1378,7 @@ server.registerTool(
         }
       }`;
       const data = await queryConfiguredChain(cfg, query);
-      return textResult(data);
+      return textResult(annotateGovernanceProposals(data));
     } catch (error) {
       return errorResult(error);
     }
@@ -1505,6 +1508,8 @@ server.registerTool(
       "Find Aave positions at risk of liquidation across 5 chains. " +
       "Returns positions with health factor, risk score (0–100), risk level " +
       "(critical/danger/warning), collateral, and debt amounts. " +
+      "By default, positions with debt under minDebtUsd (default 1000) are omitted so dust accounts do not bury real liquidation risk. " +
+      "Pass minDebtUsd=0 to include dust. The applied filter is reported on the response. " +
       "Use when asked: 'Which positions are close to liquidation on Arbitrum?', " +
       "'Show me the riskiest Aave positions on Base', 'How many critical positions are there?'",
     inputSchema: {
@@ -1521,11 +1526,16 @@ server.registerTool(
         .max(100)
         .default(25)
         .describe("Number of positions to return (default 25), sorted by riskScore desc"),
+      minDebtUsd: z
+        .number()
+        .min(0)
+        .default(1000)
+        .describe("Minimum debt in USD. Default 1000. Pass 0 to include dust accounts."),
     },
   },
-  async ({ chain, riskLevel, first }) => {
+  async ({ chain, riskLevel, first, minDebtUsd }) => {
     try {
-      const data = await getAtRiskPositions(chain, riskLevel, first);
+      const data = await getAtRiskPositions(chain, riskLevel, first, minDebtUsd);
       return textResult(data);
     } catch (error) {
       return errorResult(error);
@@ -2167,8 +2177,8 @@ server.registerPrompt(
           type: "text" as const,
           text: `Give me an overview of AAVE governance activity. Steps:
 1. Call get_governance_proposals(first=10) to get the 10 most recent proposals
-2. For each proposal, note: proposalId, title, creator, state (0=Created,1=Active,2=Queued,3=Executed,4=Failed), for/against votes
-3. Identify any currently Active (state=1) or Queued (state=2) proposals
+2. For each proposal, note: proposalId, title, creator, stateName (Governance V3: Null=0, Created=1, Active=2, Queued=3, Executed=4, Failed=5, Cancelled=6, Expired=7), for/against votes
+3. Identify any currently Active (state=2) or Queued (state=3) proposals
 4. For the most voted proposal, call get_proposal_votes(proposalId=X, first=10) to show top voters and their voting power
 5. Summarize: recent governance decisions, current active votes, and overall governance participation`,
         },
@@ -2349,7 +2359,7 @@ server.registerTool("get_v4_user_activities", {
 
 // Tool 30: get_v4_claimable_rewards
 server.registerTool("get_v4_claimable_rewards", {
-  description: "Get a user's claimable Merkl rewards on Aave V4: token amounts, USD values, claim chain, and campaign window. Points programs are reserve APY/multiplier campaigns, not claimable balances on this query. No API key needed.",
+  description: "Get a user's claimable Merkl rewards on Aave V4: token amounts, USD values, claim chain, and campaign window. Each reward is flagged expired when claimUntil is in the past. totalUsd counts only rewards that are still inside the claim window. Points programs are reserve APY/multiplier campaigns, not claimable balances on this query. No API key needed.",
   inputSchema: {
     userAddress: z.string().describe("EVM wallet address (0x...)"),
     chainId: z.number().default(1).describe("Chain ID"),
@@ -2976,6 +2986,7 @@ server.registerTool(
       "Cross-protocol borrow and supply comparison for an Aave position, in the style of a DeFi Saver 'where is it cheaper' check. " +
       "Pass an Ethereum wallet (read from the Aave V3 subgraph when GRAPH_API_KEY is set, otherwise the public Aave V3 API) " +
       "or pass collateral and debt symbols with amounts. " +
+      "Collateral and debt USD values are repriced from the live Aave V3 oracle so a stale subgraph price cannot understate LTV. " +
       "Compares Aave V3 Ethereum markets (Core, Lido, EtherFi, Horizon), SparkLend, Compound v3, Morpho Blue, " +
       "Fluid vaults, and reports Liquity V2, Maker vaults, Sky Savings Rate, and Aave V4 with explicit gaps. " +
       "A suggestion is returned only when another protocol's borrow APY is at least minAprDeltaPct (default 0.25 percentage points) cheaper, " +

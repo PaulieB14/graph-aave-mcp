@@ -82,17 +82,19 @@ test("risk queries use /subgraphs/id/ and keep the API key out of the URL", asyn
   const realFetch = globalThis.fetch;
   globalThis.fetch = async (url, init) => {
     calls.push({ url: String(url), init });
-    return new Response(
-      JSON.stringify({
-        data: {
-          positions: [{ id: "1" }],
+    const query = JSON.parse(init.body).query ?? "";
+    const data = query.includes("__type")
+      ? { __type: { fields: [{ name: "id" }, { name: "debt" }, { name: "collateral" }] } }
+      : {
+          positions: [{ id: "1", debt: "5000" }],
           protocolStats_collection: [],
           riskAlerts: [],
           liquidationCalls: [],
           healthFactorSnapshots: [],
           _meta: { block: { number: 1, timestamp: 1 }, hasIndexingErrors: false },
-        },
-      }),
+        };
+    return new Response(
+      JSON.stringify({ data }),
       { status: 200, headers: { "content-type": "application/json" } }
     );
   };
@@ -116,7 +118,8 @@ test("risk queries use /subgraphs/id/ and keep the API key out of the URL", asyn
           `https://gateway.thegraph.com/api/subgraphs/id/${LIQUIDATION_RISK_CHAINS[key].subgraphId}`
       )
     );
-    assert.equal(calls.length, RISK_CHAIN_NAMES.length + 5 + RISK_CHAIN_NAMES.length);
+    // getAtRiskPositions introspects Position, samples debt scale, then queries.
+    assert.equal(calls.length, RISK_CHAIN_NAMES.length + 7 + RISK_CHAIN_NAMES.length);
     for (const call of calls) {
       assert.equal(call.url.includes("/deployments/id/"), false);
       assert.equal(call.url.includes("/subgraphs/id/"), true);

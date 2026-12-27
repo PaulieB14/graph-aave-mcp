@@ -221,6 +221,31 @@ export function oracleToUsd(price: bigint): number | null {
   return n >= 1e15 ? n / 1e18 : n / 1e8;
 }
 
+/**
+ * Overlay live AaveOracle USD prices onto a position. Subgraph `priceInEth`
+ * is an oracle snapshot and can lag by a wide margin (cbBTC has printed
+ * ~$104k on the Ethereum subgraph while the oracle was ~$50k).
+ */
+export function applyLiveOraclePrices(
+  position: PositionSnapshot,
+  prices: Map<string, number>
+): PositionSnapshot {
+  const reprice = (row: PositionLeg): PositionLeg => {
+    const price = prices.get(canonicalSymbol(row.symbol));
+    if (price == null || !Number.isFinite(price) || price <= 0) return row;
+    return { ...row, amountUsd: row.amount * price };
+  };
+  const collateral = position.collateral.map(reprice);
+  const debt = position.debt.map(reprice);
+  return {
+    ...position,
+    collateral,
+    debt,
+    collateralUsd: sumUsd(collateral.filter((row) => row.collateralEnabled)),
+    debtUsd: sumUsd(debt),
+  };
+}
+
 function ilkId(name: string): `0x${string}` {
   const hex = Buffer.from(name, "utf8").toString("hex").padEnd(64, "0");
   return `0x${hex}`;
@@ -346,7 +371,81 @@ async function loadWalletPosition(
   if (position.collateral.length === 0 && position.debt.length === 0) {
     throw new Error(`No Aave V3 Ethereum Core position for ${user}.`);
   }
+
+  try {
+    const priced = await withTimeout(
+      repricePositionFromOracle(position),
+      12_000,
+      "Aave V3 Oracle.getAssetPrice"
+    );
+    if (priced.repriced) {
+      position = priced.position;
+      notes.push("Collateral and debt USD values use the live Aave V3 oracle, not the subgraph price snapshot.");
+    } else {
+      notes.push("Live Aave V3 oracle prices were unavailable. USD values are from the position source.");
+    }
+  } catch (error) {
+    notes.push(
+      `Live Aave V3 oracle prices were not read (${error instanceof Error ? error.message : String(error)}). USD values are from the position source.`
+    );
+  }
+
   return position;
+}
+
+async function resolveReserveAddresses(symbols: string[]): Promise<Map<string, Address>> {
+  const out = new Map<string, Address>();
+  for (const symbol of symbols) {
+    const known = tokenBySymbol(symbol);
+    if (known) out.set(canonicalSymbol(symbol), known.address);
+  }
+  const missing = uniqueSymbols(symbols).filter((symbol) => !out.has(canonicalSymbol(symbol)));
+  if (missing.length === 0) return out;
+  try {
+    const client = rpcClient("ethereum");
+    const listed = await client.readContract({
+      address: AaveV3Ethereum.AAVE_PROTOCOL_DATA_PROVIDER,
+      abi: DATA_PROVIDER_ABI,
+      functionName: "getAllReservesTokens",
+    });
+    for (const row of listed) {
+      const key = canonicalSymbol(row.symbol);
+      if (!out.has(key)) out.set(key, row.tokenAddress);
+    }
+  } catch {
+    // Known tokens still price. Unknown symbols keep the source USD value.
+  }
+  return out;
+}
+
+async function repricePositionFromOracle(
+  position: PositionSnapshot
+): Promise<{ position: PositionSnapshot; repriced: boolean }> {
+  const symbols = positionSymbols(position);
+  const addresses = await resolveReserveAddresses(symbols);
+  const wanted = uniqueSymbols(symbols)
+    .map((symbol) => ({ symbol, address: addresses.get(canonicalSymbol(symbol)) }))
+    .filter((row): row is { symbol: string; address: Address } => row.address != null);
+  if (wanted.length === 0) return { position, repriced: false };
+
+  const client = rpcClient("ethereum");
+  const rows = await client.multicall({
+    allowFailure: true,
+    contracts: wanted.map((row) => ({
+      address: AaveV3Ethereum.ORACLE,
+      abi: ORACLE_ABI,
+      functionName: "getAssetPrice" as const,
+      args: [row.address] as const,
+    })),
+  });
+  const prices = new Map<string, number>();
+  wanted.forEach((row, index) => {
+    const result = rows[index]?.status === "success" ? rows[index].result : null;
+    const usd = typeof result === "bigint" ? oracleToUsd(result) : null;
+    if (usd != null) prices.set(canonicalSymbol(row.symbol), usd);
+  });
+  if (prices.size === 0) return { position, repriced: false };
+  return { position: applyLiveOraclePrices(position, prices), repriced: true };
 }
 
 async function positionFromSubgraph(user: Address): Promise<PositionSnapshot> {
@@ -355,6 +454,7 @@ async function positionFromSubgraph(user: Address): Promise<PositionSnapshot> {
       reserve {
         symbol
         decimals
+        underlyingAsset
         liquidityRate
         variableBorrowRate
         baseLTVasCollateral
@@ -371,6 +471,7 @@ async function positionFromSubgraph(user: Address): Promise<PositionSnapshot> {
       reserve: {
         symbol: string;
         decimals: number;
+        underlyingAsset?: string;
         liquidityRate: string;
         variableBorrowRate: string;
         baseLTVasCollateral: string;
@@ -423,13 +524,13 @@ async function positionFromApi(user: Address): Promise<PositionSnapshot> {
     {
       query: `{
         userSupplies(request: { user: "${user}", markets: [{ chainId: 1, address: "${pool}" }] }) {
-          currency { symbol }
+          currency { symbol address }
           balance { amount { value } usd }
           isCollateral
           apy { value }
         }
         userBorrows(request: { user: "${user}", markets: [{ chainId: 1, address: "${pool}" }] }) {
-          currency { symbol }
+          currency { symbol address }
           debt { amount { value } usd }
           apy { value }
         }

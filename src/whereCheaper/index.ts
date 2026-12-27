@@ -78,5 +78,5 @@ export async function whereIsCheaper(input: WhereCheaperInput = {}): Promise<Whe
 
 export { WHERE_CHEAPER_CHAINS, WHERE_CHEAPER_CHAIN_NAMES } from "./chains.js";
 export { comparePosition, fitMarket, RECIPE_GAP } from "./compare.js";
-export { oracleToUsd } from "./sources.js";
+export { oracleToUsd, applyLiveOraclePrices } from "./sources.js";
 export type { WhereCheaperInput, WhereCheaperResult } from "./types.js";
