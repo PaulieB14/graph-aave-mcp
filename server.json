@@ -6,12 +6,12 @@
     "url": "https://github.com/PaulieB14/graph-aave-mcp",
     "source": "github"
   },
-  "version": "4.3.11",
+  "version": "4.3.12",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "graph-aave-mcp",
-      "version": "4.3.11",
+      "version": "4.3.12",
       "transport": {
         "type": "stdio"
       },
