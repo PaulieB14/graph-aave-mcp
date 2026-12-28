@@ -1,7 +1,7 @@
 ---
 name: graph-aave-mcp
 description: Aave V2/V3/V4 MCP server — 70 tools across 20 Graph subgraphs + Aave V4 API + on-chain view contracts. Reserves, positions, live V3 cross-market APY comparison, cross-chain liquidation risk monitoring with live HF confirmation, v5.1.0 liquidators and account risk history, Ethereum deficit recovery and governance risk parameters, governance, V4 hubs/spokes, Base equity gap shock and oracle status, loan-swap analytics, exchange rates, swap quotes, rewards, protocol history, and a durable findings store that survives context compaction.
-version: 4.3.12
+version: 4.3.13
 metadata:
   openclaw:
     requires:
