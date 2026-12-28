@@ -7,9 +7,11 @@
  * @iban_ginto's Risk Intelligence V5, once syncing completes) is picked up
  * without a code change.
  *
- * Risk Intelligence V5 keeps the original entities and field names:
+ * Risk Intelligence v5.1.0 keeps the original entities and field names:
  * positions, protocolStats_collection, riskAlerts, liquidationCalls,
- * healthFactorSnapshots.
+ * healthFactorSnapshots. Position now also exposes debtUSD, collateralUSD,
+ * hasDebt, and riskSource. New v5.1.0 entities (aaveLiquidators,
+ * aaveRiskHistories, aaveAccountStates, …) are queried from riskIntelligence.ts.
  */
 
 import { querySubgraphId } from "./graphClient.js";

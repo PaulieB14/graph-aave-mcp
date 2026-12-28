@@ -11,12 +11,15 @@
   <img width="380" height="200" src="https://glama.ai/mcp/servers/@PaulieB14/graph-aave-mcp/badge" />
 </a>
 
-**MCP server for [AAVE](https://aave.com/) V2, V3, and V4 — 66 tools across 18 Graph subgraphs + the Aave V4 API + V4 Omnigraph (for data the REST API doesn't expose).**
+**MCP server for [AAVE](https://aave.com/) V2, V3, and V4 — 70 tools across 20 Graph subgraphs + the Aave V4 API + V4 Omnigraph (for data the REST API doesn't expose).**
 
 Covers lending markets, user positions, health factors, **cross-chain liquidation risk monitoring**, liquidations, flash loans, governance, V4 hubs/spokes, exchange rates, swap quotes, loan swaps, Base equity gap shock, rewards, and protocol history.
 
 ## What's new
 
+- Risk Intelligence v5.1.0 on the existing 5 `risk-*` subgraph IDs: `get_top_liquidators` and `get_account_risk_history`
+- `get_protocol_deficit` for Aave V3 Ethereum Deficit & Recovery (`7P8rxnUoaFbEXa2vYtopJHhRE8ontaoUndH4M8Q4BpKx`)
+- `get_risk_parameter_changes` for Aave V3 Ethereum Governance Risk (`9tCMX6S4hPFZeg6WXQf5WJFR8ZWuKZfETB2PsuZCpV57`)
 - `where_is_cheaper` compares an Aave V3 Ethereum position with Spark, Compound v3, Morpho, Fluid, Liquity V2, Maker, Sky, and Aave V4, and only recommends a move the destination can actually hold. Collateral and debt USD values are repriced from the live Aave V3 oracle so a stale subgraph cbBTC print cannot understate LTV
 - `get_governance_proposals` decodes Governance V3 states as Null=0, Created=1, Active=2, Queued=3, Executed=4, Failed=5, Cancelled=6, Expired=7
 - `get_at_risk_positions` defaults to `minDebtUsd=1000` so dust accounts do not bury real liquidation risk; pass `0` to include dust
@@ -40,7 +43,9 @@ Covers lending markets, user positions, health factors, **cross-chain liquidatio
 | Source | Version | What it provides | Auth |
 |--------|---------|------------------|------|
 | **The Graph subgraphs** | V2/V3 | 10 subgraphs across 6 chains — reserves, positions, events, governance | `GRAPH_API_KEY` (free) |
-| **Liquidation Risk subgraphs** | Risk Intelligence | 5 chains, queried by permanent subgraph ID — health factors, risk scores, risk alerts, protocol risk stats | `GRAPH_API_KEY` (free) |
+| **Liquidation Risk subgraphs** | Risk Intelligence v5.1.0 | 5 chains, queried by permanent subgraph ID — health factors, risk scores, risk alerts, protocol risk stats, liquidators, account risk history | `GRAPH_API_KEY` (free) |
+| **Deficit & Recovery** | v0.2.0 | Aave V3 Ethereum bad debt created, covered, outstanding, episodes, movements | `GRAPH_API_KEY` (free) |
+| **Governance Risk** | v0.2.0 | Aave V3 Ethereum current risk parameters and parameter-change history | `GRAPH_API_KEY` (free) |
 | **Aave V4 API** | V4 | Hubs, spokes, reserves, exchange rates, user positions, activities, swap quotes, rewards | None needed |
 | **V4 Omnigraph subgraph** | V4 | Hub↔Spoke flow events, per-user risk-premium history, liquidation post-mortems, treasury/fee/deficit accounting, spoke config governance trail | `GRAPH_API_KEY` (free) |
 
@@ -158,11 +163,11 @@ Avalanche V3 and V2 are queried by subgraph ID (`https://gateway.thegraph.com/ap
 
 ## Liquidation Risk Tools
 
-8 tools powered by Risk Intelligence subgraphs across 5 chains. Requires `GRAPH_API_KEY`.
+10 tools powered by Risk Intelligence subgraphs across 5 chains. Requires `GRAPH_API_KEY`.
 
-Real-time liquidation risk monitoring with health factors, risk scores (0–100), risk level classifications (safe/warning/danger/critical), and cross-chain risk summaries.
+Real-time liquidation risk monitoring with health factors, risk scores (0–100), risk level classifications (safe/warning/danger/critical), cross-chain risk summaries, liquidator leaderboards, and per-account risk history.
 
-Each chain is queried by permanent subgraph ID (`https://gateway.thegraph.com/api/subgraphs/id/…`, `GRAPH_API_KEY` in the Authorization header), so a republish stays current — including Risk Intelligence V5 once syncing completes. V5 keeps `positions`, `protocolStats_collection`, `riskAlerts`, `liquidationCalls`, and `healthFactorSnapshots` with the same field names and types.
+Each chain is queried by permanent subgraph ID (`https://gateway.thegraph.com/api/subgraphs/id/…`, `GRAPH_API_KEY` in the Authorization header), so a republish stays current — including Risk Intelligence v5.1.0. v5.1.0 keeps `positions`, `protocolStats_collection`, `riskAlerts`, `liquidationCalls`, and `healthFactorSnapshots` with the same field names and types. Position also exposes `debtUSD`, `collateralUSD`, `hasDebt`, and `riskSource`. New entities: `aaveLiquidators`, `aaveLiquidatorAssets`, `aaveRiskHistories`, `aaveAccountStates`, `aaveAccountObservations`, `aaveReserveAssets`.
 
 ### Risk Monitoring
 
@@ -180,6 +185,8 @@ Each chain is queried by permanent subgraph ID (`https://gateway.thegraph.com/ap
 | `get_risk_alerts` | Risk level transitions — when positions move between safe/warning/danger/critical |
 | `get_risk_liquidations` | Liquidation events with collateral/debt assets, amounts, and tx hashes |
 | `get_health_factor_history` | Health factor trend over time for a specific wallet |
+| `get_top_liquidators` | Liquidators ranked by `liquidationCount`. Optional `liquidator` address. Top rows include per-asset debt repaid / collateral seized with symbols from `aaveReserveAssets`. Default chain `risk-ethereum`, default `limit` 15, max 50. |
+| `get_account_risk_history` | Lifetime min observed health factor, risk-category transitions, liquidation count, latest account state (collateral/debt base, LTV/LT bps, HF, riskCategory), and recent observations. `user` is required and lowercased. Default `observationsLimit` 10, max 50. |
 
 ### Discovery
 
@@ -198,6 +205,26 @@ Queried at `https://gateway.thegraph.com/api/subgraphs/id/<id>`.
 | Base | `Bf9yBDX9XrpNXLkfktdaSYBbfswdxcFkXzdMmBvL83SF` | Risk Intelligence — Base | 16.2K | 15.2K GRT |
 | Polygon | `FBVyahKnFFc1b6E7CpRHK59whHta3AkLCAgqfpReXAvK` | Risk Intelligence — Polygon | 13.2K | — |
 | Optimism | `9hdBacnHPDmiMCNjdFUcPFgGcPPnYWrofsKvqjoEvcKu` | Risk Intelligence — Optimism | 13.0K | — |
+
+---
+
+## Deficit & Recovery (Ethereum)
+
+1 tool. Requires `GRAPH_API_KEY`. Subgraph `deficit-recovery-ethereum` [`7P8rxnUoaFbEXa2vYtopJHhRE8ontaoUndH4M8Q4BpKx`](https://thegraph.com/explorer/subgraphs/7P8rxnUoaFbEXa2vYtopJHhRE8ontaoUndH4M8Q4BpKx) (Aave V3 Ethereum Deficit & Recovery v0.2.0).
+
+| Tool | Description |
+|------|-------------|
+| `get_protocol_deficit` | Per-reserve bad debt created, covered, still outstanding, and peak deficit, plus active/recent episodes and recent movements. Optional `activeOnly`, case-insensitive `symbol`, and `limit` (default 20). |
+
+---
+
+## Governance Risk (Ethereum)
+
+1 tool. Requires `GRAPH_API_KEY`. Subgraph `governance-risk-ethereum` [`9tCMX6S4hPFZeg6WXQf5WJFR8ZWuKZfETB2PsuZCpV57`](https://thegraph.com/explorer/subgraphs/9tCMX6S4hPFZeg6WXQf5WJFR8ZWuKZfETB2PsuZCpV57) (Aave V3 Ethereum Governance Risk v0.2.0).
+
+| Tool | Description |
+|------|-------------|
+| `get_risk_parameter_changes` | Current `parameters` and recent `parameterChanges` (LTV, liquidation threshold, caps, and related keys). Optional case-insensitive `symbol` and `limit` (default 25). ParameterChange uses `transaction`, `previous`, `previousSource`, `value`, `delta`, `eventName`, and `configurator`. |
 
 ---
 
@@ -395,6 +422,10 @@ V4 enables cross-chain lending: supply on one spoke, borrow on another. Hubs agg
 - *"Is wallet 0x... at risk of liquidation on any chain?"*
 - *"Show me recent risk alerts — which positions just became critical?"*
 - *"How has this wallet's health factor changed over time on Base?"*
+- *"Who are the top Aave liquidators on Ethereum, and what assets did they seize?"*
+- *"What is the lowest health factor wallet 0x... has ever had on Arbitrum?"*
+- *"How much Aave Ethereum bad debt is still outstanding on WETH?"*
+- *"What USDC borrow-cap changes happened recently on Aave Ethereum?"*
 
 **V4:**
 - *"What are the Aave V4 hubs and their utilization?"*
