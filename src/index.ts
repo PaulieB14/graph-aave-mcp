@@ -26,6 +26,9 @@ import {
   getHealthFactorHistory,
   getCrossChainRiskSummary,
 } from "./liquidationRisk.js";
+import { getTopLiquidators, getAccountRiskHistory } from "./riskIntelligence.js";
+import { getProtocolDeficit } from "./deficitRecovery.js";
+import { getRiskParameterChanges } from "./governanceRisk.js";
 import {
   getV4Hubs,
   getV4Spokes,
@@ -1506,6 +1509,7 @@ server.registerTool(
   {
     description:
       "Find Aave positions at risk of liquidation across 5 chains. " +
+      "Risk Intelligence v5.1.0 Position rows include debtUSD, collateralUSD, hasDebt, and riskSource when present. " +
       "Returns positions with health factor, risk score (0–100), risk level " +
       "(critical/danger/warning), collateral, and debt amounts. " +
       "By default, positions with debt under minDebtUsd (default 1000) are omitted so dust accounts do not bury real liquidation risk. " +
@@ -1726,7 +1730,7 @@ server.registerTool(
     description:
       "List all available liquidation risk chains with their names, networks, " +
       "permanent subgraph IDs (gateway /subgraphs/id/, so republishes including " +
-      "Risk Intelligence V5 are followed automatically), and 30-day query volumes. " +
+      "Risk Intelligence v5.1.0 are followed automatically), and 30-day query volumes. " +
       "Use when asked: 'Which chains have liquidation risk data?', " +
       "'What risk subgraphs are available?'.",
     inputSchema: {},
@@ -1739,6 +1743,149 @@ server.registerTool(
           ...cfg,
         }))
       );
+    } catch (error) {
+      return errorResult(error);
+    }
+  }
+);
+
+// ---------------------------------------------------------------------------
+// Tool — get_top_liquidators (Risk Intelligence v5.1.0)
+// ---------------------------------------------------------------------------
+server.registerTool(
+  "get_top_liquidators",
+  {
+    description:
+      "Rank Aave V3 liquidators from Risk Intelligence v5.1.0 by liquidationCount. " +
+      "Returns each liquidator's lifetime liquidation count, first/last liquidation block, " +
+      "and last liquidation timestamp. When a liquidator address is given, or for the top few rows, " +
+      "also returns per-asset debt repaid and collateral seized, with symbols resolved from aaveReserveAssets. " +
+      "Each liquidator's assets list is capped by assetsLimit (default 5) and reports totalAssetsCount. " +
+      "Legacy MKR (bytes32 symbol) falls back to MKR / 18 decimals. " +
+      "Use when asked: 'Who are the top liquidators on Aave Ethereum?', " +
+      "'What has liquidator 0x... seized on Arbitrum?'.",
+    inputSchema: {
+      chain: z
+        .enum(RISK_CHAIN_NAMES)
+        .default("risk-ethereum")
+        .describe("Liquidation risk chain: risk-ethereum, risk-arbitrum, risk-base, risk-polygon, risk-optimism"),
+      liquidator: z.string().optional().describe("Optional liquidator wallet address (0x...)"),
+      limit: z
+        .number()
+        .min(1)
+        .max(50)
+        .default(15)
+        .describe("Number of liquidators to return (default 15, max 50), ordered by liquidationCount desc"),
+      assetsLimit: z
+        .number()
+        .min(1)
+        .max(50)
+        .default(5)
+        .describe("Max asset legs returned per liquidator (default 5, max 50). totalAssetsCount reports the full count."),
+    },
+  },
+  async ({ chain, liquidator, limit, assetsLimit }) => {
+    try {
+      return textResult(await getTopLiquidators({ chain, liquidator, limit, assetsLimit }));
+    } catch (error) {
+      return errorResult(error);
+    }
+  }
+);
+
+// ---------------------------------------------------------------------------
+// Tool — get_account_risk_history (Risk Intelligence v5.1.0)
+// ---------------------------------------------------------------------------
+server.registerTool(
+  "get_account_risk_history",
+  {
+    description:
+      "Lifetime Aave account risk history from Risk Intelligence v5.1.0: " +
+      "minimum observed health factor, risk-category transitions, liquidation count, " +
+      "latest account state (collateral/debt USD and raw base units, LTV/LT bps, health factor, riskCategory), " +
+      "and recent account observations. NO_DEBT accounts report healthFactorDisplay \"infinite\". " +
+      "Wallet addresses are normalized to lowercase. " +
+      "Use when asked: 'What is the lowest health factor this wallet has had?', " +
+      "'How many times has 0x... been liquidated?', 'Show recent risk observations for this account'.",
+    inputSchema: {
+      user: z.string().describe("Wallet address (0x...), normalized to lowercase"),
+      chain: z
+        .enum(RISK_CHAIN_NAMES)
+        .default("risk-ethereum")
+        .describe("Liquidation risk chain: risk-ethereum, risk-arbitrum, risk-base, risk-polygon, risk-optimism"),
+      observationsLimit: z
+        .number()
+        .min(1)
+        .max(50)
+        .default(10)
+        .describe("Recent aaveAccountObservations to return (default 10, max 50)"),
+    },
+  },
+  async ({ user, chain, observationsLimit }) => {
+    try {
+      return textResult(await getAccountRiskHistory({ user, chain, observationsLimit }));
+    } catch (error) {
+      return errorResult(error);
+    }
+  }
+);
+
+// ---------------------------------------------------------------------------
+// Tool — get_protocol_deficit (Deficit & Recovery)
+// ---------------------------------------------------------------------------
+server.registerTool(
+  "get_protocol_deficit",
+  {
+    description:
+      "Aave V3 Ethereum protocol deficit and recovery: per-reserve bad debt created, covered, " +
+      "still outstanding, and peak deficit, plus active or recent deficit episodes and recent movements. " +
+      "Backed by the Deficit & Recovery subgraph (deficit-recovery-ethereum). " +
+      "Use when asked: 'How much Aave Ethereum bad debt is still outstanding?', " +
+      "'Show active WETH deficit episodes', 'What recent deficit movements happened on USDT?'.",
+    inputSchema: {
+      activeOnly: z
+        .boolean()
+        .optional()
+        .describe("If true, keep reserves with outstanding deficit, only active episodes, and only movements on those active episodes"),
+      symbol: z.string().optional().describe("Optional token symbol filter, case-insensitive (e.g. WETH, USDT)"),
+      limit: z.number().min(1).max(100).default(20).describe("Rows per collection (default 20)"),
+    },
+  },
+  async ({ activeOnly, symbol, limit }) => {
+    try {
+      return textResult(await getProtocolDeficit({ activeOnly, symbol, limit }));
+    } catch (error) {
+      return errorResult(error);
+    }
+  }
+);
+
+// ---------------------------------------------------------------------------
+// Tool — get_risk_parameter_changes (Governance Risk)
+// ---------------------------------------------------------------------------
+server.registerTool(
+  "get_risk_parameter_changes",
+  {
+    description:
+      "Aave V3 Ethereum risk-parameter history from the Governance Risk subgraph: " +
+      "current parameters (LTV, liquidation threshold, caps, and related keys) and recent parameterChanges. " +
+      "ParameterChange uses `transaction` (not transactionHash) and includes timestampIso. " +
+      "Optional symbol filter is case-insensitive. Optional key filters parameters and parameterChanges " +
+      "(e.g. reserveFactor, liquidationThreshold, ltv, borrowCap, supplyCap). " +
+      "Use when asked: 'What Aave Ethereum risk parameters changed recently?', " +
+      "'Show USDC borrow cap changes', 'What is the current WETH liquidation threshold?'.",
+    inputSchema: {
+      symbol: z.string().optional().describe("Optional token symbol filter, case-insensitive (e.g. USDC, WETH)"),
+      key: z
+        .string()
+        .optional()
+        .describe("Optional parameter key filter, e.g. reserveFactor, liquidationThreshold, ltv, borrowCap, supplyCap"),
+      limit: z.number().min(1).max(100).default(25).describe("Rows per collection (default 25)"),
+    },
+  },
+  async ({ symbol, key, limit }) => {
+    try {
+      return textResult(await getRiskParameterChanges({ symbol, key, limit }));
     } catch (error) {
       return errorResult(error);
     }
@@ -2152,9 +2299,9 @@ server.registerPrompt(
           text: `Analyze recent liquidations on AAVE ${chain}. Steps:
 1. Call get_aave_liquidations(chain="${chain}", first=${count}) to get recent liquidation events
 2. Tally: which collateral assets were most commonly seized, which debt assets were most repaid
-3. Identify the top liquidators by frequency and total volume
-4. Call get_aave_reserves(chain="${chain}") to check current LTV and liquidation thresholds for top collateral assets
-5. Identify: which markets currently have high utilization (>80%) or low health buffers
+3. Identify the top liquidators by frequency and total volume. On the 5 risk chains, also call get_top_liquidators.
+4. Call get_aave_reserves(chain="${chain}") to check current LTV and liquidation thresholds for top collateral assets. On Ethereum, get_risk_parameter_changes shows recent LTV / threshold / cap changes.
+5. Identify: which markets currently have high utilization (>80%) or low health buffers. On Ethereum, get_protocol_deficit shows outstanding bad debt.
 6. Summarize: liquidation frequency, most at-risk asset pairs, top liquidators, and market risk indicators`,
         },
       },

@@ -195,6 +195,72 @@ export const LENDING_CHAIN_NAMES = Object.keys(CHAINS).filter(
   (k) => !CHAINS[k].isGovernance
 ) as [string, ...string[]];
 
+/**
+ * Extra Graph subgraphs that are not V2/V3 lending or Governance V3.
+ * Queried by permanent subgraph ID (`/subgraphs/id/`) so republishes stay current.
+ *
+ * Combined Graph registry (20):
+ *   10 V2/V3 + Governance V3 (`CHAINS`)
+ *   + 5 Risk Intelligence (`LIQUIDATION_RISK_CHAINS`)
+ *   + 3 Aave V4 (Ethereum, Base, Avalanche)
+ *   + 2 below
+ */
+export interface ExtraSubgraphConfig {
+  name: string;
+  chain: string;
+  version: string;
+  subgraphId: string;
+  idKind: "subgraph";
+  queries30d: number;
+  description: string;
+  keyEntities: string[];
+}
+
+export const EXTRA_SUBGRAPHS: Record<string, ExtraSubgraphConfig> = {
+  "deficit-recovery-ethereum": {
+    name: "Aave V3 Ethereum Deficit & Recovery",
+    chain: "Ethereum",
+    version: "deficit-recovery-v0.2.0",
+    subgraphId: "7P8rxnUoaFbEXa2vYtopJHhRE8ontaoUndH4M8Q4BpKx",
+    idKind: "subgraph",
+    queries30d: 0,
+    description:
+      "Aave V3 Ethereum Deficit & Recovery v0.2.0 — protocol bad debt created, " +
+      "covered, still outstanding, and peak deficit per reserve, plus deficit " +
+      "episodes and movements. Queried by subgraph ID.",
+    keyEntities: [
+      "reserve (token { symbol decimals }, createdNormalized, coveredNormalized, outstandingNormalized, peakNormalized, episodesCount, current)",
+      "episode (openedAt, closedAt, durationSeconds, active, created, covered, outstanding, peak, coveragePpm)",
+      "movement (kind, borrower, caller, amount, before, after, opened, closed, tx, logIndex, sequence)",
+      "reserveDay (day, opening, created, covered, netChange, closing, peak, movements)",
+      "token (symbol, name, decimals)",
+    ],
+  },
+  "governance-risk-ethereum": {
+    name: "Aave V3 Ethereum Governance Risk",
+    chain: "Ethereum",
+    version: "governance-risk-v0.2.0",
+    subgraphId: "9tCMX6S4hPFZeg6WXQf5WJFR8ZWuKZfETB2PsuZCpV57",
+    idKind: "subgraph",
+    queries30d: 0,
+    description:
+      "Aave V3 Ethereum Governance Risk v0.2.0 — current risk parameters and " +
+      "historical parameter changes (LTV, liquidation threshold, caps, and related keys). " +
+      "Queried by subgraph ID. ParameterChange uses `transaction`, not `transactionHash`.",
+    keyEntities: [
+      "parameter (subject, token { symbol decimals }, key, unit, lastReported, lastBlock, count)",
+      "parameterChange (parameter { id key unit }, subject, token { symbol decimals }, key, unit, eventName, previous, previousSource, value, delta, blockNumber, timestamp, transaction, logIndex, configurator)",
+      "token (symbol, name, decimals)",
+    ],
+  },
+};
+
+export const EXTRA_SUBGRAPH_NAMES = Object.keys(EXTRA_SUBGRAPHS) as [string, ...string[]];
+
+/** V2/V3 + governance + 5 risk + 3 V4 + 2 extra risk subgraphs. */
+export const GRAPH_SUBGRAPH_COUNT =
+  Object.keys(CHAINS).length + 5 + 3 + Object.keys(EXTRA_SUBGRAPHS).length;
+
 /** Query a configured chain. Subgraph IDs follow republishes; deployment IDs stay pinned. */
 export async function queryConfiguredChain(
   cfg: ChainConfig,
