@@ -185,8 +185,8 @@ Each chain is queried by permanent subgraph ID (`https://gateway.thegraph.com/ap
 | `get_risk_alerts` | Risk level transitions — when positions move between safe/warning/danger/critical |
 | `get_risk_liquidations` | Liquidation events with collateral/debt assets, amounts, and tx hashes |
 | `get_health_factor_history` | Health factor trend over time for a specific wallet |
-| `get_top_liquidators` | Liquidators ranked by `liquidationCount`. Optional `liquidator` address. Top rows include per-asset debt repaid / collateral seized with symbols from `aaveReserveAssets`. Default chain `risk-ethereum`, default `limit` 15, max 50. |
-| `get_account_risk_history` | Lifetime min observed health factor, risk-category transitions, liquidation count, latest account state (collateral/debt base, LTV/LT bps, HF, riskCategory), and recent observations. `user` is required and lowercased. Default `observationsLimit` 10, max 50. |
+| `get_top_liquidators` | Liquidators ranked by `liquidationCount`. Optional `liquidator` address. Top rows include per-asset debt repaid / collateral seized with symbols from `aaveReserveAssets`. Each liquidator returns at most `assetsLimit` asset legs (default 5, max 50) plus `totalAssetsCount`. Legacy Ethereum MKR falls back to symbol `MKR`. Default chain `risk-ethereum`, default `limit` 15, max 50. |
+| `get_account_risk_history` | Lifetime min observed health factor, risk-category transitions, liquidation count, latest account state (collateral/debt USD and raw base, LTV/LT bps, HF, riskCategory), and recent observations. `NO_DEBT` / `uint256.max` health factor is reported as `healthFactorDisplay: "infinite"`. `user` is required and lowercased. Default `observationsLimit` 10, max 50. |
 
 ### Discovery
 
@@ -214,7 +214,7 @@ Queried at `https://gateway.thegraph.com/api/subgraphs/id/<id>`.
 
 | Tool | Description |
 |------|-------------|
-| `get_protocol_deficit` | Per-reserve bad debt created, covered, still outstanding, and peak deficit, plus active/recent episodes and recent movements. Optional `activeOnly`, case-insensitive `symbol`, and `limit` (default 20). |
+| `get_protocol_deficit` | Per-reserve bad debt created, covered, still outstanding, and peak deficit, plus active/recent episodes and recent movements. Optional `activeOnly` (also restricts movements to active episodes), case-insensitive `symbol`, and `limit` (default 20). |
 
 ---
 
@@ -224,7 +224,7 @@ Queried at `https://gateway.thegraph.com/api/subgraphs/id/<id>`.
 
 | Tool | Description |
 |------|-------------|
-| `get_risk_parameter_changes` | Current `parameters` and recent `parameterChanges` (LTV, liquidation threshold, caps, and related keys). Optional case-insensitive `symbol` and `limit` (default 25). ParameterChange uses `transaction`, `previous`, `previousSource`, `value`, `delta`, `eventName`, and `configurator`. |
+| `get_risk_parameter_changes` | Current `parameters` and recent `parameterChanges` (LTV, liquidation threshold, caps, and related keys). Optional case-insensitive `symbol`, `key` (e.g. `borrowCap`, `ltv`), and `limit` (default 25). ParameterChange uses `transaction`, `previous`, `previousSource`, `value`, `delta`, `eventName`, and `configurator`, plus `timestampIso`. |
 
 ---
 

@@ -13,10 +13,19 @@ const META = "_meta { block { number timestamp } hasIndexingErrors }";
 
 export const DEFAULT_LIQUIDATOR_LIMIT = 15;
 export const MAX_LIQUIDATOR_LIMIT = 50;
+export const DEFAULT_ASSETS_LIMIT = 5;
+export const MAX_ASSETS_LIMIT = 50;
 export const DEFAULT_OBSERVATIONS_LIMIT = 10;
 export const MAX_OBSERVATIONS_LIMIT = 50;
 /** When no liquidator is named, attach asset legs for this many top rows. */
 export const TOP_LIQUIDATOR_ASSET_ROWS = 5;
+/** Aave V3 healthFactorWad for accounts with no debt (uint256.max). */
+export const INFINITE_HEALTH_FACTOR_WAD =
+  "115792089237316195423570985008687907853269984665640564039457584007913129639935";
+const MKR_ETHEREUM = "0x9f8f72aa9304c8b593d555f12ef6589cc3a579a2";
+const KNOWN_TOKEN_FALLBACKS: Record<string, { symbol: string; decimals: number }> = {
+  [MKR_ETHEREUM]: { symbol: "MKR", decimals: 18 },
+};
 
 type Meta = {
   _meta?: {
@@ -87,6 +96,35 @@ function formatRaw(raw: string | null | undefined, decimals: number | null, symb
   return humanAmount(raw, decimals, symbol ?? "");
 }
 
+export function unixToIso(value: unknown): string | null {
+  if (value == null || value === "") return null;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return new Date(n * 1000).toISOString();
+}
+
+export function baseRawToUsd(raw: unknown): number | null {
+  if (raw == null || raw === "") return null;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return null;
+  return Math.round((n / 1e8) * 100) / 100;
+}
+
+export function isInfiniteHealthFactor(
+  healthFactorWad: unknown,
+  riskCategory?: unknown,
+  hasDebt?: unknown
+): boolean {
+  if (String(healthFactorWad ?? "") === INFINITE_HEALTH_FACTOR_WAD) return true;
+  if (riskCategory === "NO_DEBT") return true;
+  if (hasDebt === false) return true;
+  return false;
+}
+
+function assetActivity(row: { debtLegCount?: string; collateralLegCount?: string }): number {
+  return Number(row.debtLegCount ?? 0) + Number(row.collateralLegCount ?? 0);
+}
+
 export function attachReserveMetadata(
   assets: Array<{
     id?: string;
@@ -102,8 +140,10 @@ export function attachReserveMetadata(
   const byId = new Map(reserves.map((row) => [lower(row.id || row.reserve), row]));
   return assets.map((row) => {
     const meta = byId.get(lower(row.asset));
-    const symbol = meta?.metadataAvailable === false ? null : meta?.symbol ?? null;
-    const decimals = meta?.decimals ?? null;
+    const fallback = KNOWN_TOKEN_FALLBACKS[lower(row.asset)];
+    const symbol =
+      (meta?.metadataAvailable === false ? null : meta?.symbol ?? null) ?? fallback?.symbol ?? null;
+    const decimals = meta?.decimals ?? fallback?.decimals ?? null;
     return {
       ...row,
       liquidator: lower(row.liquidator),
@@ -170,12 +210,14 @@ export async function getTopLiquidators(args: {
   chain?: string;
   liquidator?: string;
   limit?: number;
+  assetsLimit?: number;
 }): Promise<unknown> {
   const chain = args.chain ?? "risk-ethereum";
   if (!LIQUIDATION_RISK_CHAINS[chain]) {
     throw new Error(`Unknown liquidation risk chain: ${chain}`);
   }
   const limit = clampLimit(args.limit, DEFAULT_LIQUIDATOR_LIMIT, MAX_LIQUIDATOR_LIMIT);
+  const assetsLimit = clampLimit(args.assetsLimit, DEFAULT_ASSETS_LIMIT, MAX_ASSETS_LIMIT);
   const liquidator = optionalAddress(args.liquidator, "liquidator");
 
   const query = liquidator
@@ -237,12 +279,54 @@ export async function getTopLiquidators(args: {
     chain,
     liquidator: liquidator ?? null,
     limit,
+    assetsLimit,
     assetDetailFor: assetTargets,
-    liquidators: liquidators.map((row) => ({
-      ...row,
-      assets: assetsByLiquidator.get(row.liquidator) ?? [],
-    })),
+    liquidators: liquidators.map((row) => {
+      const allAssets = [...(assetsByLiquidator.get(row.liquidator) ?? [])].sort(
+        (a, b) => assetActivity(b) - assetActivity(a)
+      );
+      return {
+        ...row,
+        totalAssetsCount: allAssets.length,
+        assets: allAssets.slice(0, assetsLimit),
+      };
+    }),
     as_of: asOf(data, chain),
+  };
+}
+
+function formatAccountState(state: Record<string, unknown> | null) {
+  if (!state) return null;
+  const infinite = isInfiniteHealthFactor(state.healthFactorWad, state.riskCategory, state.hasDebt);
+  return {
+    totalCollateralBaseRaw: state.totalCollateralBaseRaw ?? null,
+    totalDebtBaseRaw: state.totalDebtBaseRaw ?? null,
+    totalCollateralUsd: baseRawToUsd(state.totalCollateralBaseRaw),
+    totalDebtUsd: baseRawToUsd(state.totalDebtBaseRaw),
+    availableBorrowsBaseRaw: state.availableBorrowsBaseRaw ?? null,
+    liquidationThresholdBps: state.liquidationThresholdBps ?? null,
+    ltvBps: state.ltvBps ?? null,
+    healthFactor: infinite ? null : state.healthFactor ?? null,
+    healthFactorWad: state.healthFactorWad ?? null,
+    healthFactorDisplay: infinite ? "infinite" : state.healthFactor ?? null,
+    hasDebt: state.hasDebt ?? null,
+    riskCategory: state.riskCategory ?? null,
+    blockNumber: state.blockNumber ?? null,
+    timestamp: state.timestamp ?? null,
+    timestampIso: unixToIso(state.timestamp),
+    transactionHash: state.transactionHash ?? null,
+  };
+}
+
+function formatObservation(row: unknown) {
+  const state = row != null && typeof row === "object" ? (row as Record<string, unknown>) : {};
+  return {
+    ...formatAccountState(state),
+    id: state.id ?? null,
+    user: state.user ?? null,
+    protocol: state.protocol ?? null,
+    network: state.network ?? null,
+    logIndex: state.logIndex ?? null,
   };
 }
 
@@ -307,6 +391,7 @@ export async function getAccountRiskHistory(args: {
     found: Boolean(history || latestState || observations.length > 0),
     summary: history
       ? {
+          observations: history.observations ?? null,
           minimumObservedHealthFactor: history.minimumObservedHealthFactor ?? null,
           minimumObservedHealthFactorWad: history.minimumObservedHealthFactorWad ?? null,
           minimumObservedBlock: history.minimumObservedBlock ?? null,
@@ -314,27 +399,19 @@ export async function getAccountRiskHistory(args: {
           liquidationEvents: history.liquidationEvents ?? null,
           latestRiskCategory: history.latestRiskCategory ?? null,
           hasObservedDebt: history.hasObservedDebt ?? null,
+          firstObservedBlock: history.firstObservedBlock ?? null,
+          firstObservedTimestamp: history.firstObservedTimestamp ?? null,
+          firstObservedTimestampIso: unixToIso(history.firstObservedTimestamp),
+          lastObservedBlock: history.lastObservedBlock ?? null,
+          lastObservedTimestamp: history.lastObservedTimestamp ?? null,
+          lastObservedTimestampIso: unixToIso(history.lastObservedTimestamp),
+          lastLiquidationBlock: history.lastLiquidationBlock ?? null,
           lastLiquidationTimestamp: history.lastLiquidationTimestamp ?? null,
+          lastLiquidationTimestampIso: unixToIso(history.lastLiquidationTimestamp),
         }
       : null,
-    latestState: latestState
-      ? {
-          totalCollateralBaseRaw: latestState.totalCollateralBaseRaw ?? null,
-          totalDebtBaseRaw: latestState.totalDebtBaseRaw ?? null,
-          availableBorrowsBaseRaw: latestState.availableBorrowsBaseRaw ?? null,
-          liquidationThresholdBps: latestState.liquidationThresholdBps ?? null,
-          ltvBps: latestState.ltvBps ?? null,
-          healthFactor: latestState.healthFactor ?? null,
-          healthFactorWad: latestState.healthFactorWad ?? null,
-          hasDebt: latestState.hasDebt ?? null,
-          riskCategory: latestState.riskCategory ?? null,
-          blockNumber: latestState.blockNumber ?? null,
-          timestamp: latestState.timestamp ?? null,
-          transactionHash: latestState.transactionHash ?? null,
-        }
-      : null,
-    history,
-    observations,
+    latestState: formatAccountState(latestState),
+    observations: observations.map(formatObservation),
     as_of: asOf(data, chain),
   };
 }

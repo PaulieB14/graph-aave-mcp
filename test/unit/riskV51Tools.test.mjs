@@ -19,8 +19,12 @@ const {
   getAccountRiskHistory,
   attachReserveMetadata,
   clampLimit,
+  baseRawToUsd,
+  isInfiniteHealthFactor,
+  unixToIso,
   DEFAULT_LIQUIDATOR_LIMIT,
   MAX_LIQUIDATOR_LIMIT,
+  INFINITE_HEALTH_FACTOR_WAD,
 } = await import("../../build/riskIntelligence.js");
 const { getProtocolDeficit, DEFICIT_RECOVERY_CHAIN } = await import("../../build/deficitRecovery.js");
 const { getRiskParameterChanges, GOVERNANCE_RISK_CHAIN } = await import("../../build/governanceRisk.js");
@@ -35,6 +39,7 @@ const LIQUIDATOR = "0x00000000009e50a7ddb7a7b0e2ee6604fd120e49";
 const USER = "0x00000000000039bb9ad99adf9e58161e6b2907f8";
 const USDT = "0xdac17f958d2ee523a2206206994597c13d831ec7";
 const WETH = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
+const MKR = "0x9f8f72aa9304c8b593d555f12ef6589cc3a579a2";
 
 function json(data) {
   return new Response(JSON.stringify({ data }), {
@@ -94,6 +99,23 @@ test("attachReserveMetadata resolves symbols and human amounts", () => {
   assert.match(rows[0].debtRepaid, /USDT/);
 });
 
+test("attachReserveMetadata falls back to MKR when the subgraph symbol is null", () => {
+  const rows = attachReserveMetadata(
+    [{
+      liquidator: LIQUIDATOR,
+      asset: MKR,
+      debtLegCount: "0",
+      collateralLegCount: "3",
+      debtRepaidRaw: "0",
+      collateralSeizedRaw: "1500000000000000000",
+    }],
+    [{ id: MKR, reserve: MKR, symbol: null, decimals: 18, metadataAvailable: true }]
+  );
+  assert.equal(rows[0].symbol, "MKR");
+  assert.equal(rows[0].decimals, 18);
+  assert.match(rows[0].collateralSeized, /MKR/);
+});
+
 test("get_top_liquidators queries aaveLiquidators by liquidationCount and keeps the API key out of the URL", async () => {
   const mock = mockFetch((body) => {
     if (body.query.includes("aaveLiquidators")) {
@@ -140,6 +162,8 @@ test("get_top_liquidators queries aaveLiquidators by liquidationCount and keeps 
     assert.equal(result.liquidators.length, 1);
     assert.equal(result.liquidators[0].liquidationCount, "3046");
     assert.equal(result.liquidators[0].assets[0].symbol, "USDT");
+    assert.equal(result.liquidators[0].totalAssetsCount, 1);
+    assert.equal(result.assetsLimit, 5);
     assert.equal(result.as_of.subgraphId, LIQUIDATION_RISK_CHAINS["risk-ethereum"].subgraphId);
     assert.ok(mock.calls[0].query.includes("orderBy: liquidationCount"));
     assert.ok(mock.calls[0].query.includes("aaveLiquidators"));
@@ -237,7 +261,11 @@ test("get_account_risk_history lowercases the wallet and returns lifetime summar
     assert.equal(result.summary.liquidationEvents, "1");
     assert.equal(result.latestState.ltvBps, "7551");
     assert.equal(result.latestState.liquidationThresholdBps, "7847");
+    assert.equal(result.latestState.totalCollateralUsd, 0.01);
+    assert.equal(result.latestState.totalDebtUsd, 0);
     assert.equal(result.observations.length, 1);
+    assert.equal(result.observations[0].timestampIso, "1970-01-01T00:00:03.000Z");
+    assert.equal(result.history, undefined);
     assert.ok(mock.calls[0].query.includes("aaveRiskHistory"));
     assert.ok(mock.calls[0].query.includes("aaveAccountState"));
     assert.ok(mock.calls[0].query.includes("aaveAccountObservations"));
@@ -281,7 +309,7 @@ test("get_protocol_deficit queries reserves, episodes, and movements on the defi
         episodesCount: "3",
       }],
       episodes: [{ id: `${WETH}-3`, active: true, outstandingNormalized: "52964.45" }],
-      movements: [{ kind: "CREATED", tx: "0xdef", amountNormalized: "0.01" }],
+      movements: [{ kind: "CREATED", tx: "0xdef", amountNormalized: "0.01", episode: { id: `${WETH}-3`, active: true } }],
     });
   });
   try {
@@ -295,6 +323,7 @@ test("get_protocol_deficit queries reserves, episodes, and movements on the defi
     const deficitCall = mock.calls.find((call) => call.query.includes("reserves("));
     assert.ok(deficitCall.query.includes("outstanding_gt"));
     assert.ok(deficitCall.query.includes("active: true"));
+    assert.ok(deficitCall.query.includes("episode_: { active: true }"));
     assert.ok(deficitCall.query.includes("amountNormalized"));
     assert.equal(
       deficitCall.url,
@@ -347,6 +376,7 @@ test("get_risk_parameter_changes uses live ParameterChange fields including tran
         delta: "1",
         transaction: "0xaaa",
         configurator: "0x64b761d848206f447fe2dd461b0c635ec39ebb27",
+        timestamp: "1798396127",
         token: { symbol: "USDC" },
       }],
     });
@@ -357,6 +387,7 @@ test("get_risk_parameter_changes uses live ParameterChange fields including tran
     assert.equal(result.parameters[0].key, "borrowCap");
     assert.equal(result.parameterChanges[0].transaction, "0xaaa");
     assert.equal(result.parameterChanges[0].previousSource, "EVENT");
+    assert.equal(result.parameterChanges[0].timestampIso, "2026-12-27T18:28:47.000Z");
     const changeCall = mock.calls.find((call) => call.query.includes("parameterChanges"));
     assert.equal(
       changeCall.url,
@@ -487,6 +518,132 @@ test("get_protocol_deficit and get_risk_parameter_changes clamp limit", async ()
     const params = await getRiskParameterChanges({ limit: 500 });
     assert.equal(deficit.filters.limit, 100);
     assert.equal(params.filters.limit, 100);
+  } finally {
+    mock.restore();
+  }
+});
+
+test("get_top_liquidators caps assets per liquidator and reports totalAssetsCount", async () => {
+  const mock = mockFetch((body) => {
+    if (body.query.includes("aaveLiquidators")) {
+      return json({
+        _meta: { block: { number: 1, timestamp: 1 }, hasIndexingErrors: false },
+        aaveLiquidators: [{ id: LIQUIDATOR, liquidator: LIQUIDATOR, liquidationCount: "10" }],
+      });
+    }
+    if (body.query.includes("aaveLiquidatorAssets")) {
+      return json({
+        aaveLiquidatorAssets: [
+          { liquidator: LIQUIDATOR, asset: WETH, debtLegCount: "1", collateralLegCount: "9", debtRepaidRaw: "1", collateralSeizedRaw: "1" },
+          { liquidator: LIQUIDATOR, asset: USDT, debtLegCount: "8", collateralLegCount: "0", debtRepaidRaw: "1", collateralSeizedRaw: "0" },
+          { liquidator: LIQUIDATOR, asset: MKR, debtLegCount: "0", collateralLegCount: "1", debtRepaidRaw: "0", collateralSeizedRaw: "1" },
+        ],
+      });
+    }
+    return json({
+      aaveReserveAssets: [
+        { id: WETH, reserve: WETH, symbol: "WETH", decimals: 18, metadataAvailable: true },
+        { id: USDT, reserve: USDT, symbol: "USDT", decimals: 6, metadataAvailable: true },
+        { id: MKR, reserve: MKR, symbol: null, decimals: 18, metadataAvailable: true },
+      ],
+    });
+  });
+  try {
+    const result = await getTopLiquidators({ chain: "risk-ethereum", assetsLimit: 2 });
+    assert.equal(result.assetsLimit, 2);
+    assert.equal(result.liquidators[0].totalAssetsCount, 3);
+    assert.equal(result.liquidators[0].assets.length, 2);
+    assert.equal(result.liquidators[0].assets[0].symbol, "WETH");
+    assert.equal(result.liquidators[0].assets[1].symbol, "USDT");
+  } finally {
+    mock.restore();
+  }
+});
+
+test("get_account_risk_history marks NO_DEBT health factor as infinite and formats USD", async () => {
+  const mock = mockFetch(() => json({
+    _meta: { block: { number: 1, timestamp: 1 }, hasIndexingErrors: false },
+    aaveRiskHistory: {
+      observations: "1",
+      riskCategoryTransitions: "0",
+      liquidationEvents: "0",
+      latestRiskCategory: "NO_DEBT",
+      hasObservedDebt: false,
+      minimumObservedHealthFactor: null,
+      minimumObservedHealthFactorWad: INFINITE_HEALTH_FACTOR_WAD,
+      lastLiquidationTimestamp: null,
+    },
+    aaveAccountState: {
+      totalCollateralBaseRaw: "11794473972",
+      totalDebtBaseRaw: "0",
+      availableBorrowsBaseRaw: "0",
+      liquidationThresholdBps: "0",
+      ltvBps: "0",
+      healthFactor: null,
+      healthFactorWad: INFINITE_HEALTH_FACTOR_WAD,
+      hasDebt: false,
+      riskCategory: "NO_DEBT",
+      blockNumber: "1",
+      timestamp: "1773300575",
+      transactionHash: "0xabc",
+    },
+    aaveAccountObservations: [],
+  }));
+  try {
+    const result = await getAccountRiskHistory({ user: USER });
+    assert.equal(result.latestState.healthFactor, null);
+    assert.equal(result.latestState.healthFactorDisplay, "infinite");
+    assert.equal(result.latestState.totalCollateralUsd, 117.94);
+    assert.equal(result.latestState.totalDebtUsd, 0);
+    assert.equal(result.latestState.timestampIso, "2026-03-12T07:29:35.000Z");
+    assert.equal(result.history, undefined);
+    assert.equal(isInfiniteHealthFactor(INFINITE_HEALTH_FACTOR_WAD, "NO_DEBT", false), true);
+    assert.equal(baseRawToUsd("1103838"), 0.01);
+    assert.equal(unixToIso("3"), "1970-01-01T00:00:03.000Z");
+  } finally {
+    mock.restore();
+  }
+});
+
+test("get_protocol_deficit activeOnly drops movements from closed episodes", async () => {
+  const mock = mockFetch(() => json({
+    _meta: { block: { number: 1, timestamp: 1 }, hasIndexingErrors: false },
+    reserves: [{ id: WETH, outstandingNormalized: "1" }],
+    episodes: [
+      { id: `${WETH}-3`, active: true },
+      { id: `${WETH}-2`, active: false },
+    ],
+    movements: [
+      { kind: "CREATED", tx: "0xopen", episode: { id: `${WETH}-3`, active: true } },
+      { kind: "COVERED", tx: "0xclosed", episode: { id: `${WETH}-2`, active: false } },
+    ],
+  }));
+  try {
+    const result = await getProtocolDeficit({ activeOnly: true, limit: 20 });
+    assert.deepEqual(result.episodes.map((row) => row.id), [`${WETH}-3`]);
+    assert.deepEqual(result.movements.map((row) => row.tx), ["0xopen"]);
+    assert.ok(mock.calls[0].query.includes("episode_: { active: true }"));
+  } finally {
+    mock.restore();
+  }
+});
+
+test("get_risk_parameter_changes filters by key and rejects an invalid key", async () => {
+  const mock = mockFetch((body) => {
+    assert.equal(body.variables.key, "borrowCap");
+    assert.ok(body.query.includes("key: $key"));
+    return json({
+      _meta: { block: { number: 1, timestamp: 1 }, hasIndexingErrors: false },
+      parameters: [{ key: "borrowCap", lastReported: "1" }],
+      parameterChanges: [{ key: "borrowCap", timestamp: "1798396127", transaction: "0xaaa" }],
+    });
+  });
+  try {
+    const result = await getRiskParameterChanges({ key: "borrowCap", limit: 5 });
+    assert.equal(result.filters.key, "borrowCap");
+    assert.equal(result.parameters[0].key, "borrowCap");
+    assert.equal(result.parameterChanges[0].timestampIso, "2026-12-27T18:28:47.000Z");
+    await assert.rejects(() => getRiskParameterChanges({ key: "borrow cap" }), /Invalid key/);
   } finally {
     mock.restore();
   }

@@ -21,6 +21,7 @@ export const MAX_PARAMETER_LIMIT = 100;
 
 const CFG = EXTRA_SUBGRAPHS[GOVERNANCE_RISK_CHAIN];
 const META = "_meta { block { number timestamp } hasIndexingErrors }";
+const KEY_RE = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
 
 type Meta = {
   _meta?: {
@@ -38,6 +39,23 @@ function queryGovernanceRisk(query: string, variables?: Record<string, unknown>)
   return querySubgraphId(CFG.subgraphId, query, variables);
 }
 
+export function unixToIso(value: unknown): string | null {
+  if (value == null || value === "") return null;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return new Date(n * 1000).toISOString();
+}
+
+function requireParameterKey(input: string): string {
+  const raw = input.trim();
+  if (!KEY_RE.test(raw)) {
+    throw new Error(
+      `Invalid key: "${input}". Expected a parameter key such as reserveFactor, liquidationThreshold, ltv, borrowCap, or supplyCap.`
+    );
+  }
+  return raw;
+}
+
 async function tokenIdsForSymbol(symbol: string): Promise<string[]> {
   const data = (await queryGovernanceRisk(
     `query Tokens($symbol: String!) {
@@ -53,10 +71,12 @@ async function tokenIdsForSymbol(symbol: string): Promise<string[]> {
 
 export async function getRiskParameterChanges(args: {
   symbol?: string;
+  key?: string;
   limit?: number;
 }): Promise<unknown> {
   const limit = clampLimit(args.limit, DEFAULT_PARAMETER_LIMIT, MAX_PARAMETER_LIMIT);
   const symbol = args.symbol ? requireSymbol(args.symbol, "symbol") : undefined;
+  const key = args.key ? requireParameterKey(args.key) : undefined;
 
   let tokenIds: string[] | undefined;
   if (symbol) {
@@ -65,7 +85,7 @@ export async function getRiskParameterChanges(args: {
       return {
         chain: GOVERNANCE_RISK_CHAIN,
         subgraphId: CFG.subgraphId,
-        filters: { symbol, limit },
+        filters: { symbol, key: key ?? null, limit },
         parameters: [],
         parameterChanges: [],
         note: `No governance-risk token matched symbol "${symbol}".`,
@@ -80,11 +100,20 @@ export async function getRiskParameterChanges(args: {
     }
   }
 
-  const where = tokenIds ? ", where: { token_in: $tokenIds }" : "";
-  const varDefs = tokenIds ? "$limit: Int!, $tokenIds: [String!]!" : "$limit: Int!";
+  const clauses: string[] = [];
+  if (tokenIds) clauses.push("token_in: $tokenIds");
+  if (key) clauses.push("key: $key");
+  const where = clauses.length ? `, where: { ${clauses.join(", ")} }` : "";
+  const varDefs = ["$limit: Int!"];
+  if (tokenIds) varDefs.push("$tokenIds: [String!]!");
+  if (key) varDefs.push("$key: String!");
+
+  const variables: Record<string, unknown> = { limit };
+  if (tokenIds) variables.tokenIds = tokenIds;
+  if (key) variables.key = key;
 
   const data = (await queryGovernanceRisk(
-    `query RiskParameterChanges(${varDefs}) {
+    `query RiskParameterChanges(${varDefs.join(", ")}) {
       ${META}
       parameters(first: $limit, orderBy: lastBlock, orderDirection: desc${where}) {
         id subject token { id symbol name decimals } key unit lastReported lastBlock count
@@ -98,18 +127,21 @@ export async function getRiskParameterChanges(args: {
         blockNumber timestamp transaction logIndex configurator
       }
     }`,
-    tokenIds ? { limit, tokenIds } : { limit }
+    variables
   )) as Meta & {
-    parameters?: unknown[];
-    parameterChanges?: unknown[];
+    parameters?: Array<Record<string, unknown>>;
+    parameterChanges?: Array<Record<string, unknown>>;
   };
 
   return {
     chain: GOVERNANCE_RISK_CHAIN,
     subgraphId: CFG.subgraphId,
-    filters: { symbol: symbol ?? null, limit },
+    filters: { symbol: symbol ?? null, key: key ?? null, limit },
     parameters: data.parameters ?? [],
-    parameterChanges: data.parameterChanges ?? [],
+    parameterChanges: (data.parameterChanges ?? []).map((row) => ({
+      ...row,
+      timestampIso: unixToIso(row.timestamp),
+    })),
     as_of: {
       source: "subgraph",
       subgraphId: CFG.subgraphId,

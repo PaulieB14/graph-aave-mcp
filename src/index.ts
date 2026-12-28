@@ -1760,6 +1760,8 @@ server.registerTool(
       "Returns each liquidator's lifetime liquidation count, first/last liquidation block, " +
       "and last liquidation timestamp. When a liquidator address is given, or for the top few rows, " +
       "also returns per-asset debt repaid and collateral seized, with symbols resolved from aaveReserveAssets. " +
+      "Each liquidator's assets list is capped by assetsLimit (default 5) and reports totalAssetsCount. " +
+      "Legacy MKR (bytes32 symbol) falls back to MKR / 18 decimals. " +
       "Use when asked: 'Who are the top liquidators on Aave Ethereum?', " +
       "'What has liquidator 0x... seized on Arbitrum?'.",
     inputSchema: {
@@ -1774,11 +1776,17 @@ server.registerTool(
         .max(50)
         .default(15)
         .describe("Number of liquidators to return (default 15, max 50), ordered by liquidationCount desc"),
+      assetsLimit: z
+        .number()
+        .min(1)
+        .max(50)
+        .default(5)
+        .describe("Max asset legs returned per liquidator (default 5, max 50). totalAssetsCount reports the full count."),
     },
   },
-  async ({ chain, liquidator, limit }) => {
+  async ({ chain, liquidator, limit, assetsLimit }) => {
     try {
-      return textResult(await getTopLiquidators({ chain, liquidator, limit }));
+      return textResult(await getTopLiquidators({ chain, liquidator, limit, assetsLimit }));
     } catch (error) {
       return errorResult(error);
     }
@@ -1794,8 +1802,9 @@ server.registerTool(
     description:
       "Lifetime Aave account risk history from Risk Intelligence v5.1.0: " +
       "minimum observed health factor, risk-category transitions, liquidation count, " +
-      "latest account state (collateral/debt base units, LTV/LT bps, health factor, riskCategory), " +
-      "and recent account observations. Wallet addresses are normalized to lowercase. " +
+      "latest account state (collateral/debt USD and raw base units, LTV/LT bps, health factor, riskCategory), " +
+      "and recent account observations. NO_DEBT accounts report healthFactorDisplay \"infinite\". " +
+      "Wallet addresses are normalized to lowercase. " +
       "Use when asked: 'What is the lowest health factor this wallet has had?', " +
       "'How many times has 0x... been liquidated?', 'Show recent risk observations for this account'.",
     inputSchema: {
@@ -1837,7 +1846,7 @@ server.registerTool(
       activeOnly: z
         .boolean()
         .optional()
-        .describe("If true, keep reserves with outstanding deficit and only active episodes"),
+        .describe("If true, keep reserves with outstanding deficit, only active episodes, and only movements on those active episodes"),
       symbol: z.string().optional().describe("Optional token symbol filter, case-insensitive (e.g. WETH, USDT)"),
       limit: z.number().min(1).max(100).default(20).describe("Rows per collection (default 20)"),
     },
@@ -1860,17 +1869,23 @@ server.registerTool(
     description:
       "Aave V3 Ethereum risk-parameter history from the Governance Risk subgraph: " +
       "current parameters (LTV, liquidation threshold, caps, and related keys) and recent parameterChanges. " +
-      "ParameterChange uses `transaction` (not transactionHash). Optional symbol filter is case-insensitive. " +
+      "ParameterChange uses `transaction` (not transactionHash) and includes timestampIso. " +
+      "Optional symbol filter is case-insensitive. Optional key filters parameters and parameterChanges " +
+      "(e.g. reserveFactor, liquidationThreshold, ltv, borrowCap, supplyCap). " +
       "Use when asked: 'What Aave Ethereum risk parameters changed recently?', " +
       "'Show USDC borrow cap changes', 'What is the current WETH liquidation threshold?'.",
     inputSchema: {
       symbol: z.string().optional().describe("Optional token symbol filter, case-insensitive (e.g. USDC, WETH)"),
+      key: z
+        .string()
+        .optional()
+        .describe("Optional parameter key filter, e.g. reserveFactor, liquidationThreshold, ltv, borrowCap, supplyCap"),
       limit: z.number().min(1).max(100).default(25).describe("Rows per collection (default 25)"),
     },
   },
-  async ({ symbol, limit }) => {
+  async ({ symbol, key, limit }) => {
     try {
-      return textResult(await getRiskParameterChanges({ symbol, limit }));
+      return textResult(await getRiskParameterChanges({ symbol, key, limit }));
     } catch (error) {
       return errorResult(error);
     }

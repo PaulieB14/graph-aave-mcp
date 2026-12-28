@@ -83,6 +83,7 @@ export async function getProtocolDeficit(args: {
   if (activeOnly) {
     reserveWhere.push(`outstanding_gt: "0"`);
     episodeWhere.push("active: true");
+    movementWhere.push("episode_: { active: true }");
   }
   if (tokenIds) {
     reserveWhere.push("id_in: $tokenIds");
@@ -118,7 +119,7 @@ export async function getProtocolDeficit(args: {
       movements(first: $limit, orderBy: timestamp, orderDirection: desc${movementWhereClause}) {
         id
         reserve { id token { symbol decimals } }
-        episode { id }
+        episode { id active }
         kind borrower caller amount before after opened closed
         blockNumber timestamp tx logIndex sequence amountNormalized afterNormalized
       }
@@ -126,17 +127,22 @@ export async function getProtocolDeficit(args: {
     tokenIds ? { limit, tokenIds } : { limit }
   )) as Meta & {
     reserves?: unknown[];
-    episodes?: unknown[];
-    movements?: unknown[];
+    episodes?: Array<{ active?: boolean }>;
+    movements?: Array<{ episode?: { active?: boolean } | null }>;
   };
+
+  const episodes = data.episodes ?? [];
+  const movements = (data.movements ?? []).filter((row) =>
+    activeOnly ? row.episode?.active === true : true
+  );
 
   return {
     chain: DEFICIT_RECOVERY_CHAIN,
     subgraphId: CFG.subgraphId,
     filters: { activeOnly, symbol: symbol ?? null, limit },
     reserves: data.reserves ?? [],
-    episodes: data.episodes ?? [],
-    movements: data.movements ?? [],
+    episodes: activeOnly ? episodes.filter((row) => row.active === true) : episodes,
+    movements,
     as_of: {
       source: "subgraph",
       subgraphId: CFG.subgraphId,
